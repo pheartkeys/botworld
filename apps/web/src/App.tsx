@@ -40,6 +40,8 @@ export interface AppProps {
   initialHeadwayMs?: number;
   initialEnvelopes?: ReadonlyArray<A2uiEnvelope>;
   wsUrl?: string;
+  preferredShardId?: string;
+  localOccupantId?: string;
   onUserAction?: (action: A2uiSurfaceActionEvent) => void;
 }
 
@@ -408,6 +410,8 @@ export function App({
   initialHeadwayMs = 22_500,
   initialEnvelopes,
   wsUrl,
+  preferredShardId,
+  localOccupantId,
   onUserAction,
 }: AppProps): React.JSX.Element {
   const [deliverables, setDeliverables] = useState<DeliverableRecord[]>(() => [
@@ -632,10 +636,11 @@ export function App({
       const op = localOperatorRef.current;
       const joinFrame: ClientWorldFrame = ClientWorldFrameSchema.parse({
         type: 'join_shard',
-        occupantId: op.occupantId,
+        occupantId: localOccupantId ?? op.occupantId,
         displayName: op.displayName,
         kind: op.kind,
         ...(op.workspaceId ? { workspaceId: op.workspaceId } : {}),
+        ...(preferredShardId ? { preferredShardId } : {}),
         ...(op.avatar ? { avatar: op.avatar } : {}),
         x: op.x,
         y: op.y,

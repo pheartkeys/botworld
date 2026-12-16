@@ -7,6 +7,8 @@
     "node": ">=22"
   },
   "scripts": {
+    "dev:server": "pnpm --filter @botworld/world-server dev",
+    "dev:web": "pnpm --filter @botworld/web dev",
     "build": "pnpm -r build",
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck"

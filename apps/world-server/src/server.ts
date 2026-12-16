@@ -39,6 +39,7 @@ import {
   registerWorldWsRoutes,
   type WorldWsBroadcaster,
 } from './routes/ws-world.js';
+import type { ServerWorldFrame } from '@botworld/shared';
 
 export * from './civic/utility-grid.js';
 export * from './civic/simulation-engine.js';
@@ -70,6 +71,7 @@ export interface WorldServerContext {
     principal: RegisteredTestTokenPrincipal,
   ): void;
   ensureDbMigrated(): Promise<void>;
+  broadcastToShard(shardId: string, frame: ServerWorldFrame): void;
 }
 
 declare module 'fastify' {
@@ -355,6 +357,9 @@ export async function buildWorldServer(
       testTokens.set(trimmed, principal);
     },
     ensureDbMigrated,
+    broadcastToShard(shardId: string, frame: ServerWorldFrame): void {
+      wsBroadcaster?.broadcastToShard(shardId, frame);
+    },
   };
 
   app.decorate('world', worldContext);
