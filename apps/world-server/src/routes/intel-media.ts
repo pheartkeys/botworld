@@ -341,6 +341,15 @@ function sendIntelMediaRouteError(reply: FastifyReply, err: unknown) {
   throw err;
 }
 
+interface IntelMediaRoutesState {
+  deps: RegisterIntelMediaRoutesDeps;
+  nowMs: () => number;
+  allowedRunnerOrigins: Set<string>;
+  videoSeq: number;
+}
+
+const intelMediaRoutesState = new WeakMap<FastifyInstance, IntelMediaRoutesState>();
+
 /**
  * Registers authenticated, tenant-scoped `/api/intel/*` and `/api/avatars/depth-head`
  * routes backed by `IntelMediaClient`, `FoundryDeliverablePipeline`, `IntelMediaRepo`
@@ -350,12 +359,26 @@ export async function registerIntelMediaRoutes(
   app: FastifyInstance,
   deps: RegisterIntelMediaRoutesDeps,
 ): Promise<void> {
-  const nowMs = deps.nowMs ?? deps.authConfig.nowMs ?? Date.now;
-  const allowedRunnerOrigins = normalizeAllowedOrigins(deps.allowedRunnerOrigins);
-  let videoSeq = 0;
+  const nextNowMs = deps.nowMs ?? deps.authConfig.nowMs ?? Date.now;
+  const nextOrigins = normalizeAllowedOrigins(deps.allowedRunnerOrigins);
+  const existing = intelMediaRoutesState.get(app);
+  if (existing) {
+    existing.deps = deps;
+    existing.nowMs = nextNowMs;
+    existing.allowedRunnerOrigins = nextOrigins;
+    return;
+  }
+
+  const state: IntelMediaRoutesState = {
+    deps,
+    nowMs: nextNowMs,
+    allowedRunnerOrigins: nextOrigins,
+    videoSeq: 0,
+  };
+  intelMediaRoutesState.set(app, state);
 
   app.post('/api/intel/research/harvest', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsed = ResearchHarvestBodySchema.safeParse(request.body ?? {});
@@ -371,11 +394,11 @@ export async function registerIntelMediaRoutes(
     const cdpRelayToken = parsed.data.cdpRelayToken ?? parsed.data.cdp_relay_token;
 
     try {
-      assertAllowedRunnerOrigin(cdpRelayUrl, allowedRunnerOrigins, 'cdpRelayUrl');
+      assertAllowedRunnerOrigin(cdpRelayUrl, state.allowedRunnerOrigins, 'cdpRelayUrl');
 
-      if (deps.gatekeeper) {
-        await deps.ensureDbMigrated();
-        await authorizeFoundryActionWithPool(deps.dbPool, deps.gatekeeper, {
+      if (state.deps.gatekeeper) {
+        await state.deps.ensureDbMigrated();
+        await authorizeFoundryActionWithPool(state.deps.dbPool, state.deps.gatekeeper, {
           workspaceId: principal.workspaceId,
           occupantId: principal.occupantId,
           actorOccupantId: principal.occupantId,
@@ -386,11 +409,11 @@ export async function registerIntelMediaRoutes(
           ...(parsed.data.approvalGrantId
             ? { approvalGrantId: parsed.data.approvalGrantId }
             : {}),
-          nowMs: nowMs(),
+          nowMs: state.nowMs(),
         });
       }
 
-      const result = await deps.intelClient.harvestResearch({
+      const result = await state.deps.intelClient.harvestResearch({
         workspace_id: principal.workspaceId,
         channel: parsed.data.channel,
         ...(parsed.data.query ? { query: parsed.data.query } : {}),
@@ -400,7 +423,7 @@ export async function registerIntelMediaRoutes(
         ...(cdpRelayToken ? { cdp_relay_token: cdpRelayToken } : {}),
       });
 
-      deps.utilityGrid?.recordDraw({
+      state.deps.utilityGrid?.recordDraw({
         workspaceId: principal.workspaceId,
         grid: 'CONTEXT_FIBER',
         units: 1,
@@ -416,7 +439,7 @@ export async function registerIntelMediaRoutes(
           : `Research (${result.channel}): status ${result.status}${result.error_code ? ` (${result.error_code})` : ''}`;
 
       const a2uiBriefing = compileAgentOutputToA2ui({
-        surfaceId: `research:${result.channel}:${nowMs()}`,
+        surfaceId: `research:${result.channel}:${state.nowMs()}`,
         rawText: summaryText,
       });
 
@@ -430,7 +453,7 @@ export async function registerIntelMediaRoutes(
   });
 
   app.post('/api/intel/brand-dna/extract', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsed = BrandDnaExtractBodySchema.safeParse(request.body ?? {});
@@ -442,9 +465,9 @@ export async function registerIntelMediaRoutes(
     }
 
     try {
-      if (deps.gatekeeper) {
-        await deps.ensureDbMigrated();
-        await authorizeFoundryActionWithPool(deps.dbPool, deps.gatekeeper, {
+      if (state.deps.gatekeeper) {
+        await state.deps.ensureDbMigrated();
+        await authorizeFoundryActionWithPool(state.deps.dbPool, state.deps.gatekeeper, {
           workspaceId: principal.workspaceId,
           occupantId: principal.occupantId,
           actorOccupantId: principal.occupantId,
@@ -455,32 +478,32 @@ export async function registerIntelMediaRoutes(
           ...(parsed.data.approvalGrantId
             ? { approvalGrantId: parsed.data.approvalGrantId }
             : {}),
-          nowMs: nowMs(),
+          nowMs: state.nowMs(),
         });
       }
 
-      const extracted = await deps.intelClient.extractBrandDna({
+      const extracted = await state.deps.intelClient.extractBrandDna({
         workspace_id: principal.workspaceId,
         url: parsed.data.url,
       });
 
-      deps.utilityGrid?.recordDraw({
+      state.deps.utilityGrid?.recordDraw({
         workspaceId: principal.workspaceId,
         grid: 'MEMORY_WATERWORKS',
         units: 1,
         quotaCap: DEFAULT_UTILITY_QUOTA_CAP,
       });
 
-      await deps.ensureDbMigrated();
+      await state.deps.ensureDbMigrated();
       const brandDna = await withTenantContext(
-        deps.dbPool,
+        state.deps.dbPool,
         { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
         (tx) =>
           IntelMediaRepo.upsertBrandDna(tx, {
             ...extracted,
             workspaceId: principal.workspaceId,
             workspace_id: principal.workspaceId,
-            nowMs: nowMs(),
+            nowMs: state.nowMs(),
           }),
       );
 
@@ -491,12 +514,12 @@ export async function registerIntelMediaRoutes(
   });
 
   app.get('/api/intel/brand-dna', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
-    await deps.ensureDbMigrated();
+    await state.deps.ensureDbMigrated();
     const profiles = await withTenantContext(
-      deps.dbPool,
+      state.deps.dbPool,
       { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
       (tx) => IntelMediaRepo.listBrandDna(tx),
     );
@@ -504,7 +527,7 @@ export async function registerIntelMediaRoutes(
   });
 
   app.post('/api/intel/creative/render', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsed = CreativeRenderBodySchema.safeParse(request.body ?? {});
@@ -518,13 +541,13 @@ export async function registerIntelMediaRoutes(
     try {
       assertAllowedRunnerOrigin(
         parsed.data.runnerGpuUrl,
-        allowedRunnerOrigins,
+        state.allowedRunnerOrigins,
         'runnerGpuUrl',
       );
 
-      await deps.ensureDbMigrated();
-      const result = await deps.pipeline.runBrandCreativeDeliverableWithPool(
-        deps.dbPool,
+      await state.deps.ensureDbMigrated();
+      const result = await state.deps.pipeline.runBrandCreativeDeliverableWithPool(
+        state.deps.dbPool,
         {
           workspaceId: principal.workspaceId,
           actorOccupantId: principal.occupantId,
@@ -556,7 +579,7 @@ export async function registerIntelMediaRoutes(
           ...(parsed.data.approvalGrantId
             ? { approvalGrantId: parsed.data.approvalGrantId }
             : {}),
-          nowMs: nowMs(),
+          nowMs: state.nowMs(),
         },
       );
 
@@ -567,7 +590,7 @@ export async function registerIntelMediaRoutes(
   });
 
   app.post('/api/intel/video/clip-and-score', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsed = VideoClipBodySchema.safeParse(request.body ?? {});
@@ -585,16 +608,16 @@ export async function registerIntelMediaRoutes(
       });
     }
 
-    const currentMs = nowMs();
+    const currentMs = state.nowMs();
     const deliverableCode =
-      parsed.data.deliverableCode ?? `DLV-VID-${currentMs}-${++videoSeq}`;
+      parsed.data.deliverableCode ?? `DLV-VID-${currentMs}-${++state.videoSeq}`;
 
     try {
       assertWorkspaceScopedArtifactUri(sourceVideoUrl, principal.workspaceId);
 
-      await deps.ensureDbMigrated();
-      const result = await deps.pipeline.runVideoClipDeliverableWithPool(
-        deps.dbPool,
+      await state.deps.ensureDbMigrated();
+      const result = await state.deps.pipeline.runVideoClipDeliverableWithPool(
+        state.deps.dbPool,
         {
           workspaceId: principal.workspaceId,
           actorOccupantId: principal.occupantId,
@@ -625,7 +648,7 @@ export async function registerIntelMediaRoutes(
   });
 
   app.get('/api/intel/assets', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsedQuery = AssetsQuerySchema.safeParse(request.query ?? {});
@@ -636,9 +659,9 @@ export async function registerIntelMediaRoutes(
       });
     }
 
-    await deps.ensureDbMigrated();
+    await state.deps.ensureDbMigrated();
     const assets = await withTenantContext(
-      deps.dbPool,
+      state.deps.dbPool,
       { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
       (tx) =>
         IntelMediaRepo.listCreativeAssets(
@@ -652,7 +675,7 @@ export async function registerIntelMediaRoutes(
   });
 
   app.post('/api/avatars/depth-head', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsed = AvatarDepthHeadBodySchema.safeParse(request.body ?? {});
@@ -685,9 +708,9 @@ export async function registerIntelMediaRoutes(
     try {
       assertWorkspaceScopedArtifactUri(sourceUrl, principal.workspaceId);
 
-      await deps.ensureDbMigrated();
-      const result = await deps.pipeline.runAvatarDepthHeadBuildWithPool(
-        deps.dbPool,
+      await state.deps.ensureDbMigrated();
+      const result = await state.deps.pipeline.runAvatarDepthHeadBuildWithPool(
+        state.deps.dbPool,
         {
           workspaceId: principal.workspaceId,
           actorOccupantId: principal.occupantId,
@@ -714,7 +737,7 @@ export async function registerIntelMediaRoutes(
           ...(parsed.data.approvalGrantId
             ? { approvalGrantId: parsed.data.approvalGrantId }
             : {}),
-          nowMs: nowMs(),
+          nowMs: state.nowMs(),
         },
       );
 
@@ -725,12 +748,12 @@ export async function registerIntelMediaRoutes(
   });
 
   app.get('/api/avatars/depth-head', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
-    await deps.ensureDbMigrated();
+    await state.deps.ensureDbMigrated();
     const depthMesh = await withTenantContext(
-      deps.dbPool,
+      state.deps.dbPool,
       { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
       (tx) => IntelMediaRepo.getAvatarDepthMesh(tx, principal.occupantId),
     );
@@ -750,7 +773,7 @@ export async function registerIntelMediaRoutes(
   app.get<{ Params: { occupantId: string } }>(
     '/api/avatars/depth-head/:occupantId',
     async (request, reply) => {
-      const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+      const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
       if (!principal) return;
 
       const occupantId = request.params.occupantId?.trim();
@@ -761,9 +784,9 @@ export async function registerIntelMediaRoutes(
         });
       }
 
-      await deps.ensureDbMigrated();
+      await state.deps.ensureDbMigrated();
       const depthMesh = await withTenantContext(
-        deps.dbPool,
+        state.deps.dbPool,
         { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
         (tx) => IntelMediaRepo.getAvatarDepthMesh(tx, occupantId),
       );
