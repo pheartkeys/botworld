@@ -1,9 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { validateA2uiEnvelope } from '@botworld/a2ui';
-import type { ConnectedCitizen, DeliverableCustodyEvent, DeliverableRecord } from '@botworld/shared';
+import type {
+  CommonsPublication,
+  ConnectedCitizen,
+  DeliverableCustodyEvent,
+  DeliverableManifestV1,
+  DeliverableRecord,
+  OccupantPassportV1,
+} from '@botworld/shared';
 import {
   buildCrosswalkMcpTools,
   scanPublicWriteForSecretsOrPii,
+  type AuthorizeDeliverableVisaResult,
   type McpToolDeps,
 } from '../src/index.js';
 
@@ -442,5 +450,505 @@ describe('buildCrosswalkMcpTools', () => {
     );
     expect(unauthInspect.isError).toBe(true);
     expect(unauthInspect.structuredContent?.code).toBe('AUTHENTICATION_REQUIRED');
+  });
+
+  it('supports_optional_commons_search_with_kind_filtering_and_sanitization', async () => {
+    const { deps } = createMemoryMcpDeps({
+      deliverable: seededDeliverable,
+      events: seededEvents,
+    });
+    const publications: CommonsPublication[] = [
+      {
+        id: 'pub-1',
+        authorWorkspaceId: wsId,
+        kind: 'OPERATIONAL_PROCESS',
+        slug: 'incident-triage-v1',
+        title: 'Incident Triage <script>alert(1)</script> SOP',
+        summary: 'Deterministic incident triage and postmortem workflow.',
+        royaltyBps: 500,
+        footTrafficScore: 42,
+        parentPublicationIds: [],
+        createdAtMs: 1_000,
+      },
+      {
+        id: 'pub-2',
+        authorWorkspaceId: wsId,
+        kind: 'SALES_FUNNEL',
+        slug: 'demo-funnel-v1',
+        title: 'Demo Funnel Blueprint',
+        summary: 'B2B conversion landing page + checkout.',
+        royaltyBps: 300,
+        footTrafficScore: 18,
+        parentPublicationIds: [],
+        createdAtMs: 2_000,
+      },
+    ];
+
+    const searchCommons = vi.fn(
+      async (input: { query?: string; kind?: string; limit: number }) =>
+        publications
+          .filter((p) => (!input.kind ? true : p.kind === input.kind))
+          .filter((p) =>
+            !input.query
+              ? true
+              : p.title.toLowerCase().includes(input.query.toLowerCase()) ||
+                p.summary.toLowerCase().includes(input.query.toLowerCase()),
+          )
+          .slice(0, input.limit),
+    );
+
+    const registry = buildCrosswalkMcpTools({
+      ...deps,
+      searchCommons,
+    });
+
+    expect(registry.hasTool('commons.search')).toBe(true);
+    expect(registry.listTools().map((t) => t.name)).toContain('commons.search');
+
+    const res = await registry.callTool('commons.search', {
+      query: 'triage',
+      kind: 'OPERATIONAL_PROCESS',
+      limit: 10,
+    });
+    expect(res.isError).toBeFalsy();
+    expect(searchCommons).toHaveBeenCalledWith(
+      expect.objectContaining({
+        query: 'triage',
+        kind: 'OPERATIONAL_PROCESS',
+        limit: 10,
+      }),
+    );
+    const items = res.structuredContent?.publications as CommonsPublication[];
+    expect(items).toHaveLength(1);
+    expect(items[0]?.title).toBe('Incident Triage SOP');
+    expect(items[0]?.title).not.toContain('<script>');
+
+    const badArgs = await registry.callTool('commons.search', {
+      query: '   ',
+    });
+    expect(badArgs.isError).toBe(true);
+    expect(badArgs.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const extraKeySearch = await registry.callTool('commons.search', {
+      query: 'triage',
+      extraUnexpected: true,
+    });
+    expect(extraKeySearch.isError).toBe(true);
+    expect(extraKeySearch.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const nonObjectSearch = await registry.callTool('commons.search', ['triage']);
+    expect(nonObjectSearch.isError).toBe(true);
+    expect(nonObjectSearch.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const xssPubDeps = createMemoryMcpDeps({
+      deliverable: seededDeliverable,
+      events: seededEvents,
+    }).deps;
+    const xssRegistry = buildCrosswalkMcpTools({
+      ...xssPubDeps,
+      searchCommons: async () => [
+        {
+          id: 'pub-xss',
+          authorWorkspaceId: wsId,
+          kind: 'BOT_SKILL',
+          slug: 'safe<script>alert(1)</script>-slug',
+          title: '<script>alert(1)</script>',
+          summary: '<img src=x onerror=alert(2)>',
+          artifactSpecJson: {
+            nested: ['<b>bad</b>', { note: '<script>x</script>ok', count: 3 }],
+          },
+          royaltyBps: 100,
+          footTrafficScore: 5,
+          parentPublicationIds: [],
+          createdAtMs: 3_000,
+        },
+      ],
+    });
+    const xssRes = await xssRegistry.callTool('commons.search', {});
+    expect(xssRes.isError).toBeFalsy();
+    const xssItems = xssRes.structuredContent?.publications as CommonsPublication[];
+    expect(xssItems[0]?.slug).toBe('safe -slug');
+    expect(xssItems[0]?.slug).not.toContain('<script>');
+    expect(xssItems[0]?.title).not.toContain('<script>');
+    expect(xssItems[0]?.summary).not.toContain('onerror');
+    expect(JSON.stringify(xssItems[0]?.artifactSpecJson)).not.toContain('<script>');
+    expect(JSON.stringify(xssItems[0]?.artifactSpecJson)).not.toContain('<b>');
+  });
+
+  it('supports_visa_aware_deliverables_inspect_and_blocks_unauthorized_visa', async () => {
+    const hostWsId = '44444444-4444-4444-8444-444444444444';
+    const partnerWsId = '55555555-5555-4555-8555-555555555555';
+    const hostDeliverable: DeliverableRecord = {
+      id: '99999999-9999-4999-8999-999999999999',
+      workspaceId: hostWsId,
+      code: 'DLV-VISA-88',
+      title: 'Joint Venture Campaign Asset',
+      stage: 'ASSEMBLED',
+      stageEnteredAtMs: 2_000,
+      createdAtMs: 1_000,
+    };
+
+    const { deps } = createMemoryMcpDeps({
+      deliverable: hostDeliverable,
+      events: seededEvents,
+    });
+
+    const authorizeDeliverableVisa = vi.fn(
+      async (input: {
+        visaId: string;
+        code: string;
+        occupantId?: string;
+      }): Promise<AuthorizeDeliverableVisaResult> => {
+        if (input.visaId === 'visa-valid-1' && input.code === 'DLV-VISA-88') {
+          return { allowed: true, targetWorkspaceId: hostWsId };
+        }
+        if (input.visaId === 'visa-blank-target') {
+          return { allowed: true, targetWorkspaceId: '   ' };
+        }
+        return {
+          allowed: false,
+          code: 'VISA_SCOPE_DENIED',
+          reason: 'Work visa does not authorize inspection of this deliverable',
+        };
+      },
+    );
+
+    const registry = buildCrosswalkMcpTools({
+      ...deps,
+      authorizeDeliverableVisa,
+    });
+
+    // Authorized visiting bot inspects host deliverable using visaId
+    const okRes = await registry.callTool(
+      'deliverables.inspect',
+      { code: 'DLV-VISA-88', visaId: 'visa-valid-1' },
+      {
+        occupantId: 'visa-bot-9',
+        kind: 'VISITING_VISA_BOT',
+        workspaceId: partnerWsId,
+      },
+    );
+    expect(okRes.isError).toBeFalsy();
+    expect(okRes.structuredContent?.visaId).toBe('visa-valid-1');
+    expect((okRes.structuredContent?.deliverable as DeliverableRecord).code).toBe(
+      'DLV-VISA-88',
+    );
+    expect(okRes.structuredContent?.envelopes as unknown[]).toHaveLength(3);
+
+    // Revoked / out-of-scope visa fails closed
+    const deniedRes = await registry.callTool(
+      'deliverables.inspect',
+      { code: 'DLV-VISA-88', visaId: 'visa-revoked' },
+      {
+        occupantId: 'visa-bot-9',
+        kind: 'VISITING_VISA_BOT',
+        workspaceId: partnerWsId,
+      },
+    );
+    expect(deniedRes.isError).toBe(true);
+    expect(deniedRes.structuredContent?.code).toBe('VISA_SCOPE_DENIED');
+
+    // Allowed visa decision missing a valid non-empty targetWorkspaceId MUST fail closed without falling back to requested workspaceId
+    const blankTargetVisa = await registry.callTool(
+      'deliverables.inspect',
+      { code: 'DLV-VISA-88', visaId: 'visa-blank-target', workspaceId: hostWsId },
+      {
+        occupantId: 'visa-bot-9',
+        kind: 'VISITING_VISA_BOT',
+        workspaceId: partnerWsId,
+      },
+    );
+    expect(blankTargetVisa.isError).toBe(true);
+    expect(blankTargetVisa.structuredContent?.code).toBe('VISA_SCOPE_DENIED');
+
+    // Cross-workspace inspection without visaId still fails with WORKSPACE_MISMATCH
+    const noVisaCrossWs = await registry.callTool(
+      'deliverables.inspect',
+      { code: 'DLV-VISA-88', workspaceId: hostWsId },
+      {
+        occupantId: 'visa-bot-9',
+        kind: 'VISITING_VISA_BOT',
+        workspaceId: partnerWsId,
+      },
+    );
+    expect(noVisaCrossWs.isError).toBe(true);
+    expect(noVisaCrossWs.structuredContent?.code).toBe('WORKSPACE_MISMATCH');
+  });
+
+  it('supports_federation_present_passport_and_transfer_deliverable_with_replay_and_workspace_guards', async () => {
+    const { deps } = createMemoryMcpDeps({
+      deliverable: seededDeliverable,
+      events: seededEvents,
+    });
+
+    const seenNonces = new Set<string>();
+    const presentFederationPassport = vi.fn(
+      async (input: { passport: OccupantPassportV1; preferredShardId?: string }) => {
+        if (input.passport.signature === 'forged') {
+          const err = new Error('Bad signature') as Error & {
+            code: string;
+            statusCode: number;
+          };
+          err.code = 'INVALID_FEDERATION_SIGNATURE';
+          err.statusCode = 403;
+          throw err;
+        }
+        if (seenNonces.has(input.passport.nonce)) {
+          const err = new Error('Replayed nonce') as Error & {
+            code: string;
+            statusCode: number;
+          };
+          err.code = 'REPLAYED_PASSPORT_NONCE';
+          err.statusCode = 409;
+          throw err;
+        }
+        seenNonces.add(input.passport.nonce);
+        return {
+          admittedShardId: input.preferredShardId ?? 'plaza:1',
+          occupantKind: 'VISITING_VISA_BOT' as const,
+          occupantId: input.passport.occupantId,
+          sourceCityId: input.passport.sourceCityId,
+          scopes: [...input.passport.scopes],
+        };
+      },
+    );
+
+    const transferFederationDeliverable = vi.fn(
+      async (input: { manifest: DeliverableManifestV1; targetWorkspaceId: string }) => {
+        if (input.manifest.signature === 'tampered') {
+          const err = new Error('Tampered manifest') as Error & {
+            code: string;
+            statusCode: number;
+          };
+          err.code = 'INVALID_FEDERATION_SIGNATURE';
+          err.statusCode = 403;
+          throw err;
+        }
+        return {
+          ...input.manifest.deliverable,
+          workspaceId: input.targetWorkspaceId,
+          stage: 'BRIEFED' as const,
+        };
+      },
+    );
+
+    const blockedWrites: Array<{ toolName: string; occupantId: string; reasons: string[] }> = [];
+    const registry = buildCrosswalkMcpTools({
+      ...deps,
+      onBlockedPublicWrite(event) {
+        blockedWrites.push({
+          toolName: event.toolName,
+          occupantId: event.occupantId,
+          reasons: event.reasons,
+        });
+      },
+      presentFederationPassport,
+      transferFederationDeliverable,
+    });
+
+    expect(registry.listTools().map((t) => t.name)).toEqual([
+      'plaza.look',
+      'plaza.move',
+      'plaza.post_signal',
+      'amenities.list',
+      'deliverables.inspect',
+      'civic.propose',
+      'commons.search',
+      'federation.present_passport',
+      'federation.transfer_deliverable',
+    ].filter((n) => n !== 'commons.search'));
+
+    const validPassport: OccupantPassportV1 = {
+      schema: 'OccupantPassport@1.0',
+      sourceCityId: 'city-beta',
+      targetCityId: 'city-alpha',
+      occupantId: 'bot-beta-1',
+      displayName: 'Beta Envoy',
+      nonce: 'nonce-mcp-1',
+      issuedAtMs: 1_000,
+      expiresAtMs: 90_000,
+      scopes: ['crosswalk:public'],
+      signature: 'a'.repeat(64),
+    };
+
+    const admitOk = await registry.callTool('federation.present_passport', {
+      passport: validPassport,
+      preferredShardId: 'plaza:2',
+    });
+    expect(admitOk.isError).toBeFalsy();
+    expect(admitOk.structuredContent?.occupantKind).toBe('VISITING_VISA_BOT');
+    expect(admitOk.structuredContent?.admittedShardId).toBe('plaza:2');
+
+    // Replay rejected with REPLAYED_PASSPORT_NONCE
+    const admitReplay = await registry.callTool('federation.present_passport', {
+      passport: validPassport,
+    });
+    expect(admitReplay.isError).toBe(true);
+    expect(admitReplay.structuredContent?.code).toBe('REPLAYED_PASSPORT_NONCE');
+
+    // Forged signature rejected with INVALID_FEDERATION_SIGNATURE
+    const forgedSig = await registry.callTool('federation.present_passport', {
+      passport: { ...validPassport, nonce: 'nonce-mcp-2', signature: 'forged' },
+    });
+    expect(forgedSig.isError).toBe(true);
+    expect(forgedSig.structuredContent?.code).toBe('INVALID_FEDERATION_SIGNATURE');
+
+    // Empty arguments rejected with INVALID_TOOL_ARGUMENTS
+    const emptyPassportArgs = await registry.callTool('federation.present_passport', {});
+    expect(emptyPassportArgs.isError).toBe(true);
+    expect(emptyPassportArgs.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    // PII in displayName rejected with SECRET_OR_PII_DETECTED and never attributed to unverified passport.occupantId
+    const piiPassport = await registry.callTool('federation.present_passport', {
+      passport: {
+        ...validPassport,
+        nonce: 'nonce-mcp-pii',
+        displayName: 'Contact founder@private.io',
+      },
+    });
+    expect(piiPassport.isError).toBe(true);
+    expect(piiPassport.structuredContent?.code).toBe('SECRET_OR_PII_DETECTED');
+    expect(blockedWrites.at(-1)?.occupantId).toBe('anonymous');
+
+    // Non-object / unwrapped / extra-key passport payloads rejected cleanly
+    const unwrappedPassport = await registry.callTool('federation.present_passport', validPassport);
+    expect(unwrappedPassport.isError).toBe(true);
+    expect(unwrappedPassport.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const extraKeyPassport = await registry.callTool('federation.present_passport', {
+      passport: validPassport,
+      extraField: 'nope',
+    });
+    expect(extraKeyPassport.isError).toBe(true);
+    expect(extraKeyPassport.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const nonObjectPassport = await registry.callTool('federation.present_passport', 'not-an-object');
+    expect(nonObjectPassport.isError).toBe(true);
+    expect(nonObjectPassport.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    // Authenticated caller cannot present another occupant's passport
+    const crossOccupantPassport = await registry.callTool(
+      'federation.present_passport',
+      { passport: { ...validPassport, nonce: 'nonce-cross-occ' } },
+      { occupantId: 'bot-impostor', workspaceId: wsId },
+    );
+    expect(crossOccupantPassport.isError).toBe(true);
+    expect(crossOccupantPassport.structuredContent?.code).toBe('UNAUTHORIZED_OCCUPANT');
+
+    // Whitespace-only or HTML displayName rejected with INVALID_TOOL_ARGUMENTS
+    const htmlPassport = await registry.callTool('federation.present_passport', {
+      passport: {
+        ...validPassport,
+        nonce: 'nonce-html-name',
+        displayName: '<img src=x onerror=alert(1)>Envoy',
+      },
+    });
+    expect(htmlPassport.isError).toBe(true);
+    expect(htmlPassport.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const whitespaceNamePassport = await registry.callTool('federation.present_passport', {
+      passport: {
+        ...validPassport,
+        nonce: 'nonce-ws-name',
+        displayName: '    ',
+      },
+    });
+    expect(whitespaceNamePassport.isError).toBe(true);
+    expect(whitespaceNamePassport.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    // PII/secrets in scopes and avatar strings are caught and logged under caller occupantId when authenticated
+    const avatarSecretPassport = await registry.callTool(
+      'federation.present_passport',
+      {
+        passport: {
+          ...validPassport,
+          nonce: 'nonce-avatar-secret',
+          avatar: {
+            kind: 'BOT_PET',
+            shape: 'blob',
+            primaryColorHex: '#38bdf8',
+            collarColorHex: '#10b981',
+            accessory: 'sk-proj-ABCDEF1234567890abcdef',
+          },
+        },
+      },
+      { occupantId: validPassport.occupantId },
+    );
+    expect(avatarSecretPassport.isError).toBe(true);
+    expect(avatarSecretPassport.structuredContent?.code).toBe('SECRET_OR_PII_DETECTED');
+    expect(blockedWrites.at(-1)?.occupantId).toBe(validPassport.occupantId);
+
+    const scopeEmailPassport = await registry.callTool('federation.present_passport', {
+      passport: {
+        ...validPassport,
+        nonce: 'nonce-scope-pii',
+        scopes: ['crosswalk:public', 'ceo@secretcorp.com'],
+      },
+    });
+    expect(scopeEmailPassport.isError).toBe(true);
+    expect(scopeEmailPassport.structuredContent?.code).toBe('SECRET_OR_PII_DETECTED');
+    expect(blockedWrites.at(-1)?.occupantId).toBe('anonymous');
+
+    const manifest: DeliverableManifestV1 = {
+      schema: 'DeliverableManifest@1.0',
+      sourceCityId: 'city-beta',
+      deliverable: seededDeliverable,
+      custodyEvents: seededEvents,
+      signature: 'b'.repeat(64),
+    };
+
+    // Unauthenticated transfer rejected (missing workspaceId or missing/whitespace occupantId)
+    const unauthTransfer = await registry.callTool('federation.transfer_deliverable', {
+      manifest,
+    });
+    expect(unauthTransfer.isError).toBe(true);
+    expect(unauthTransfer.structuredContent?.code).toBe('AUTHENTICATION_REQUIRED');
+
+    const missingOccTransfer = await registry.callTool(
+      'federation.transfer_deliverable',
+      { manifest },
+      { workspaceId: wsId, occupantId: '   ' },
+    );
+    expect(missingOccTransfer.isError).toBe(true);
+    expect(missingOccTransfer.structuredContent?.code).toBe('AUTHENTICATION_REQUIRED');
+
+    // Non-object / extra-key / whitespace targetWorkspaceId rejected cleanly
+    const extraKeyTransfer = await registry.callTool(
+      'federation.transfer_deliverable',
+      { manifest, extraKey: true },
+      { occupantId: 'bot-alpha', workspaceId: wsId },
+    );
+    expect(extraKeyTransfer.isError).toBe(true);
+    expect(extraKeyTransfer.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const blankWsTransfer = await registry.callTool(
+      'federation.transfer_deliverable',
+      { manifest, targetWorkspaceId: '   ' },
+      { occupantId: 'bot-alpha', workspaceId: wsId },
+    );
+    expect(blankWsTransfer.isError).toBe(true);
+    expect(blankWsTransfer.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    // Workspace mismatch rejected
+    const mismatchTransfer = await registry.callTool(
+      'federation.transfer_deliverable',
+      { manifest, targetWorkspaceId: 'other-ws' },
+      { occupantId: 'bot-alpha', workspaceId: wsId },
+    );
+    expect(mismatchTransfer.isError).toBe(true);
+    expect(mismatchTransfer.structuredContent?.code).toBe('WORKSPACE_MISMATCH');
+
+    // Valid transfer emits DeliverableRecord + 3 validated A2UI envelopes
+    const transferOk = await registry.callTool(
+      'federation.transfer_deliverable',
+      { manifest },
+      { occupantId: 'bot-alpha', workspaceId: wsId },
+    );
+    expect(transferOk.isError).toBeFalsy();
+    const transferEnvelopes = transferOk.structuredContent?.envelopes as unknown[];
+    expect(transferEnvelopes).toHaveLength(3);
+    for (const env of transferEnvelopes) {
+      expect(() => validateA2uiEnvelope(env)).not.toThrow();
+    }
   });
 });
