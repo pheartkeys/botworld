@@ -619,5 +619,24 @@ describe('Deterministic Outbound Gate & Multi-Provider Mail Sync', () => {
     });
     expect(hookRes.suppressedEmail).toBe('bounce@example.com');
     expect(dnc.isSuppressed('default', 'bounce@example.com').suppressed).toBe(true);
+
+    // UTF-16 length-expanding uppercase Unicode (U+0130 'İ') must preserve exact index alignment
+    const unicodeBody = 'İyi günler https://one.test and https://two.test\nReply STOP to unsubscribe.';
+    const unicodeHtml =
+      '<p>İyi günler <a href="https://one.test">one</a> <a href="https://two.test">two</a></p><p>Reply STOP to unsubscribe.</p>';
+    expect(extractOutboundLinksFromHtml(unicodeHtml)).toEqual([
+      'https://one.test',
+      'https://two.test',
+    ]);
+    const unicodeRes = gate.validate({
+      workspaceId: 'ws-1',
+      recipientEmail: 'ada@acme-saas.io',
+      subject: 'Merhaba',
+      body: unicodeBody,
+      htmlBody: unicodeHtml,
+      verificationStatus: 'VALID',
+    });
+    expect(unicodeRes.allowed).toBe(false);
+    expect(unicodeRes.reasons).toEqual(['TOO_MANY_LINKS']);
   });
 });

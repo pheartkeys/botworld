@@ -134,12 +134,16 @@ function isUrlChar(code: number): boolean {
   );
 }
 
+function toAsciiLower(s: string): string {
+  return s.replace(/[A-Z]+/g, (m) => m.toLowerCase());
+}
+
 function scanRawHttpUrlsOutsideSpans(
   cleaned: string,
   coveredSpans: TextSpan[],
 ): string[] {
   const urls: string[] = [];
-  const lower = cleaned.toLowerCase();
+  const lower = toAsciiLower(cleaned);
   const sortedSpans =
     coveredSpans.length > 1
       ? [...coveredSpans].sort((a, b) => a.start - b.start)
@@ -287,7 +291,7 @@ function isAttrNameStopChar(code: number): boolean {
  */
 export function extractOutboundLinksFromHtml(rawHtml: string): string[] {
   const cleaned = rawHtml.replace(ZERO_WIDTH_RE, '');
-  const lower = cleaned.toLowerCase();
+  const lower = toAsciiLower(cleaned);
   const urls: string[] = [];
   const coveredSpans: TextSpan[] = [];
 
