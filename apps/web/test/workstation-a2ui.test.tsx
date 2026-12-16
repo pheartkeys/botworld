@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import React from 'react';
-import type { DeliverableRecord } from '@botworld/shared';
+import {
+  ClientWorldFrameSchema,
+  type ConnectedCitizen,
+  type DeliverableRecord,
+} from '@botworld/shared';
 import {
   buildDeliverablePassportSurface,
   compileAgentOutputToA2ui,
@@ -11,8 +15,14 @@ import {
 import { A2uiSurfaceRenderer } from '../src/a2ui/A2uiSurfaceRenderer.js';
 import { WorkstationSplitView } from '../src/components/WorkstationSplitView.js';
 import { App } from '../src/App.js';
+import { CivicWorldController } from '../src/world/civic-scene.js';
+import * as petsGeometry from '../src/world/pets-geometry.js';
+import * as webglSupport from '../src/world/webgl-support.js';
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  webglSupport.resetWebGLProbeCache();
   cleanup();
 });
 
@@ -428,5 +438,199 @@ describe('A2UI v1.0 Native Renderer & Tab Workstation Split View', () => {
 
     fireEvent.keyDown(window, { key: 'Tab' });
     expect(screen.getByText(/Workstation Mode/i)).toBeDefined();
+  });
+
+  it('probes WebGL on a detached canvas without pre-locking live canvas and swaps desk avatars without recreating renderer', () => {
+    const liveCanvas = document.createElement('canvas');
+    const liveGetContextSpy = vi.spyOn(liveCanvas, 'getContext');
+    const loseContextSpy = vi.fn();
+
+    const probeCanvas = document.createElement('canvas');
+    vi.spyOn(probeCanvas, 'getContext').mockImplementation((contextId: string) => {
+      if (contextId === 'webgl2') {
+        return {
+          getExtension: (ext: string) =>
+            ext === 'WEBGL_lose_context' ? { loseContext: loseContextSpy } : null,
+        } as unknown as WebGL2RenderingContext;
+      }
+      return null;
+    });
+
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation(((tagName: string) => {
+      if (tagName.toLowerCase() === 'canvas') {
+        return probeCanvas;
+      }
+      return origCreateElement(tagName);
+    }) as typeof document.createElement);
+
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/130.0');
+    vi.stubGlobal('WebGLRenderingContext', function MockWebGLRenderingContext() {});
+    webglSupport.resetWebGLProbeCache();
+
+    expect(webglSupport.canInitializeWebGL()).toBe(true);
+    expect(liveGetContextSpy).not.toHaveBeenCalled();
+    expect(loseContextSpy).toHaveBeenCalledTimes(1);
+
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    webglSupport.resetWebGLProbeCache();
+
+    // Verify CitizenDeskMiniViewport mounts viewport once and swaps only avatar meshes across roster clicks
+    const webglProbeSpy = vi.spyOn(webglSupport, 'canInitializeWebGL');
+    const avatarBuilderSpy = vi.spyOn(petsGeometry, 'buildCitizenAvatarGroup');
+    const citizens: ConnectedCitizen[] = [
+      {
+        occupantId: 'bot-a',
+        displayName: 'Alpha Desk Bot',
+        kind: 'WORKSPACE_BOT',
+        x: 0,
+        y: 0,
+        z: 0,
+        rotY: 0,
+        stratum: 'L0',
+      },
+      {
+        occupantId: 'bot-b',
+        displayName: 'Beta Desk Bot',
+        kind: 'VISITING_VISA_BOT',
+        x: 2,
+        y: 0,
+        z: 1,
+        rotY: 0,
+        stratum: 'L+1',
+      },
+    ];
+
+    render(
+      <WorkstationSplitView
+        deliverables={[]}
+        envelopes={[]}
+        citizens={citizens}
+        onAction={vi.fn()}
+      />,
+    );
+
+    expect(webglProbeSpy).toHaveBeenCalledTimes(1);
+    expect(avatarBuilderSpy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /Beta Desk Bot/i }));
+    expect(webglProbeSpy).toHaveBeenCalledTimes(1);
+    expect(avatarBuilderSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends join_shard on WebSocket open and applies civic_tick without clobbering live capsule state', () => {
+    const sockets: Array<{
+      url: string;
+      sent: string[];
+      open: () => void;
+      emitMessage: (payload: unknown) => void;
+    }> = [];
+
+    class MockWebSocket {
+      private listeners = new Map<string, Set<(event: unknown) => void>>();
+      readonly sent: string[] = [];
+
+      constructor(public readonly url: string) {
+        sockets.push({
+          url,
+          sent: this.sent,
+          open: () => this.dispatch('open', {}),
+          emitMessage: (payload: unknown) =>
+            this.dispatch('message', { data: JSON.stringify(payload) }),
+        });
+      }
+
+      addEventListener(type: string, cb: (event: unknown) => void): void {
+        let set = this.listeners.get(type);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(type, set);
+        }
+        set.add(cb);
+      }
+
+      removeEventListener(type: string, cb: (event: unknown) => void): void {
+        this.listeners.get(type)?.delete(cb);
+      }
+
+      send(data: string): void {
+        this.sent.push(data);
+      }
+
+      close(): void {
+        this.listeners.clear();
+      }
+
+      private dispatch(type: string, event: unknown): void {
+        for (const cb of this.listeners.get(type) ?? []) {
+          cb(event);
+        }
+      }
+    }
+
+    vi.stubGlobal('WebSocket', MockWebSocket);
+
+    const syncDeliverablesSpy = vi.spyOn(CivicWorldController.prototype, 'syncDeliverables');
+    const syncCitizensSpy = vi.spyOn(CivicWorldController.prototype, 'syncCitizens');
+    const applyCivicTickSpy = vi.spyOn(CivicWorldController.prototype, 'applyCivicTick');
+
+    render(<App wsUrl="ws://localhost:3001/ws/world" />);
+
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0].url).toBe('ws://localhost:3001/ws/world');
+
+    // Open triggers valid join_shard ClientWorldFrame
+    act(() => {
+      sockets[0].open();
+    });
+    expect(sockets[0].sent).toHaveLength(1);
+    const sentFrame = ClientWorldFrameSchema.parse(JSON.parse(sockets[0].sent[0]));
+    expect(sentFrame).toMatchObject({
+      type: 'join_shard',
+      occupantId: 'human-founder-1',
+      displayName: 'Founder Operator',
+      kind: 'HUMAN_USER',
+    });
+
+    // Clear post-mount sync counts before live civic_tick arrives
+    syncDeliverablesSpy.mockClear();
+    syncCitizensSpy.mockClear();
+
+    act(() => {
+      sockets[0].emitMessage({
+        type: 'civic_tick',
+        serverTimeMs: 9_000,
+        weather: 'RATE_LIMIT_STORM',
+        metroTrams: [
+          { tramId: 'metro-tram-1', lineName: 'Civic Loop', stratum: 'L+1', progress01: 0.42 },
+        ],
+        capsules: [
+          {
+            deliverableCode: 'DLV-408',
+            stage: 'IN_TRANSIT_OR_LIVE',
+            stratum: 'L+1',
+            progress01: 0.77,
+            isBottlenecked: false,
+          },
+        ],
+        bottlenecks: [
+          {
+            deliverableCode: 'DLV-419',
+            stage: 'DETERMINISTIC_QA_GATE',
+            queueWaitMs: 660_000,
+          },
+        ],
+      });
+    });
+
+    expect(applyCivicTickSpy).toHaveBeenCalledTimes(1);
+    // Neither syncDeliverables nor syncCitizens re-runs on civic_tick, preserving live tick capsule positions
+    expect(syncDeliverablesSpy).not.toHaveBeenCalled();
+    expect(syncCitizensSpy).not.toHaveBeenCalled();
+
+    expect(screen.getByTestId('weather-badge').textContent).toMatch(/Rate-Limit Storm/i);
+    expect(screen.getByRole('button', { name: 'DLV-419' })).toBeDefined();
+    expect(screen.queryByRole('button', { name: 'DLV-408' })).toBeNull();
   });
 });

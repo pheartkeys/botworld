@@ -1,19 +1,47 @@
 import * as THREE from 'three';
 
+let cachedWebGLSupport: boolean | null = null;
+
 /**
- * Checks whether the current environment supports creating a real WebGL context
- * without triggering headless jsdom `HTMLCanvasElement.prototype.getContext` errors.
+ * Clears the cached WebGL support probe result (useful in test environments).
  */
-export function canInitializeWebGL(canvas: HTMLCanvasElement): boolean {
-  if (typeof window === 'undefined' || typeof WebGLRenderingContext === 'undefined') {
+export function resetWebGLProbeCache(): void {
+  cachedWebGLSupport = null;
+}
+
+/**
+ * Probes WebGL availability on a detached canvas so the live render `<canvas>`
+ * never has its context pre-created with default attributes before Three.js mounts.
+ */
+export function canInitializeWebGL(): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return false;
+  }
+  if (typeof WebGLRenderingContext === 'undefined') {
     return false;
   }
   if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent)) {
     return false;
   }
+  if (cachedWebGLSupport !== null) {
+    return cachedWebGLSupport;
+  }
+
   try {
-    return Boolean(canvas.getContext('webgl2') || canvas.getContext('webgl'));
+    const probeCanvas = document.createElement('canvas');
+    const gl =
+      (probeCanvas.getContext('webgl2') as WebGL2RenderingContext | null) ||
+      (probeCanvas.getContext('webgl') as WebGLRenderingContext | null);
+    if (!gl) {
+      cachedWebGLSupport = false;
+      return false;
+    }
+    const loseExt = gl.getExtension('WEBGL_lose_context');
+    loseExt?.loseContext();
+    cachedWebGLSupport = true;
+    return true;
   } catch {
+    cachedWebGLSupport = false;
     return false;
   }
 }

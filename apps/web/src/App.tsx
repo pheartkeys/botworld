@@ -2,11 +2,13 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import {
   CIVIC_LENS_MODES,
+  ClientWorldFrameSchema,
   DELIVERABLE_STAGES,
   ServerWorldFrameSchema,
   UTILITY_GRID_KINDS,
   type CameraMode,
   type CivicLensMode,
+  type ClientWorldFrame,
   type ConnectedCitizen,
   type DeliverableBottleneckAlert,
   type DeliverableCustodyEvent,
@@ -471,6 +473,13 @@ export function App({
 
   const worldCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const worldViewportRef = useRef<HTMLDivElement | null>(null);
+  const bottlenecksRef = useRef<DeliverableBottleneckAlert[]>(bottlenecks);
+  bottlenecksRef.current = bottlenecks;
+  const localOperatorRef = useRef<ConnectedCitizen>(
+    initialCitizens.find((c) => c.kind === 'HUMAN_USER') ??
+      initialCitizens[0] ??
+      DEFAULT_CITIZENS[0],
+  );
 
   // Lifecycle-safe controller creation (StrictMode-compatible: fresh controller per mount).
   useEffect(() => {
@@ -486,22 +495,45 @@ export function App({
     };
   }, []);
 
-  // Sync civic state into the headless-safe 3D CivicWorldController.
+  // Sync live citizens separately so WebSocket citizen frames do not clobber deliverable ticks.
   useEffect(() => {
     if (!worldController) {
       return;
     }
     worldController.syncCitizens(citizens);
-    worldController.syncDeliverables(deliverables, bottlenecks);
+    setSceneSummary(worldController.getSceneStateSummary());
+    setTransitTargets(worldController.getTransitTargets());
+  }, [worldController, citizens]);
+
+  // Sync local deliverable lifecycle mutations without re-triggering on civic_tick bottleneck updates.
+  useEffect(() => {
+    if (!worldController) {
+      return;
+    }
+    worldController.syncDeliverables(deliverables, bottlenecksRef.current);
+    setSceneSummary(worldController.getSceneStateSummary());
+    setTransitTargets(worldController.getTransitTargets());
+  }, [worldController, deliverables]);
+
+  useEffect(() => {
+    if (!worldController) {
+      return;
+    }
     worldController.setWeather(weather);
+    setSceneSummary(worldController.getSceneStateSummary());
+  }, [worldController, weather]);
+
+  useEffect(() => {
+    if (!worldController) {
+      return;
+    }
     const statuses: Partial<Record<UtilityGridKind, UtilityGridStatus>> = {};
     for (const meter of utilityGrids) {
       statuses[meter.grid] = meter.status;
     }
     worldController.setUtilityGridStatuses(statuses);
     setSceneSummary(worldController.getSceneStateSummary());
-    setTransitTargets(worldController.getTransitTargets());
-  }, [worldController, citizens, deliverables, bottlenecks, weather, utilityGrids]);
+  }, [worldController, utilityGrids]);
 
   useEffect(() => {
     if (!worldController) {
@@ -526,7 +558,7 @@ export function App({
     }
     const canvas = worldCanvasRef.current;
     const container = worldViewportRef.current;
-    if (!canvas || !container || !canInitializeWebGL(canvas)) {
+    if (!canvas || !container || !canInitializeWebGL()) {
       setWebglMounted(false);
       return;
     }
@@ -591,11 +623,30 @@ export function App({
 
   // Optional live WebSocket connection to /ws/world when wsUrl is provided.
   useEffect(() => {
-    if (!effectiveWsUrl || typeof WebSocket === 'undefined') {
+    if (!effectiveWsUrl || !worldController || typeof WebSocket === 'undefined') {
       return;
     }
     const socket = new WebSocket(effectiveWsUrl);
-    socket.addEventListener('message', (event) => {
+
+    const handleOpen = (): void => {
+      const op = localOperatorRef.current;
+      const joinFrame: ClientWorldFrame = ClientWorldFrameSchema.parse({
+        type: 'join_shard',
+        occupantId: op.occupantId,
+        displayName: op.displayName,
+        kind: op.kind,
+        ...(op.workspaceId ? { workspaceId: op.workspaceId } : {}),
+        ...(op.avatar ? { avatar: op.avatar } : {}),
+        x: op.x,
+        y: op.y,
+        z: op.z,
+        rotY: op.rotY,
+        ...(op.stratum ? { stratum: op.stratum } : {}),
+      });
+      socket.send(JSON.stringify(joinFrame));
+    };
+
+    const handleMessage = (event: MessageEvent): void => {
       let parsedJson: unknown;
       try {
         parsedJson = JSON.parse(String(event.data));
@@ -637,25 +688,28 @@ export function App({
           setCitizens((prev) => prev.filter((c) => c.occupantId !== frame.occupantId));
           break;
         case 'civic_tick':
+          worldController.applyCivicTick({
+            weather: frame.weather,
+            metroTrams: frame.metroTrams,
+            capsules: frame.capsules,
+            bottlenecks: frame.bottlenecks,
+          });
           setWeather(frame.weather);
           setBottlenecks(frame.bottlenecks);
-          if (worldController) {
-            worldController.applyCivicTick({
-              weather: frame.weather,
-              metroTrams: frame.metroTrams,
-              capsules: frame.capsules,
-              bottlenecks: frame.bottlenecks,
-            });
-            setSceneSummary(worldController.getSceneStateSummary());
-            setTransitTargets(worldController.getTransitTargets());
-          }
+          setSceneSummary(worldController.getSceneStateSummary());
+          setTransitTargets(worldController.getTransitTargets());
           break;
         default:
           break;
       }
-    });
+    };
+
+    socket.addEventListener('open', handleOpen);
+    socket.addEventListener('message', handleMessage);
 
     return () => {
+      socket.removeEventListener('open', handleOpen);
+      socket.removeEventListener('message', handleMessage);
       socket.close();
     };
   }, [effectiveWsUrl, worldController]);

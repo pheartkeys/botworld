@@ -75,10 +75,12 @@ function CitizenDeskMiniViewport({
   citizen: ConnectedCitizen;
 }): React.JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const avatarSlotRef = useRef<THREE.Group | null>(null);
   const [webglActive, setWebglActive] = useState(false);
 
   const avatarSpec = useMemo(() => resolveAvatarForDesk(citizen), [citizen]);
 
+  // Mount scene, lights, desk pad, and optional WebGLRenderer once per viewport lifecycle.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) {
@@ -102,8 +104,10 @@ function CitizenDeskMiniViewport({
     deskPad.position.set(0, -0.07, 0);
     scene.add(deskPad);
 
-    const avatarGroup = buildCitizenAvatarGroup(avatarSpec);
-    scene.add(avatarGroup);
+    const avatarSlot = new THREE.Group();
+    avatarSlot.name = 'DeskCitizenSlot';
+    scene.add(avatarSlot);
+    avatarSlotRef.current = avatarSlot;
 
     const width = Math.max(220, canvas.clientWidth || 280);
     const height = Math.max(150, canvas.clientHeight || 170);
@@ -111,9 +115,10 @@ function CitizenDeskMiniViewport({
     camera.position.set(0, 1.35, 3.6);
     camera.lookAt(0, 0.9, 0);
 
-    if (!canInitializeWebGL(canvas)) {
+    if (!canInitializeWebGL()) {
       setWebglActive(false);
       return () => {
+        avatarSlotRef.current = null;
         disposeObjectSubtree(scene);
         scene.clear();
       };
@@ -131,7 +136,7 @@ function CitizenDeskMiniViewport({
       const renderTick = (now: number): void => {
         const dtSec = Math.min(0.1, Math.max(0, (now - lastTime) / 1000));
         lastTime = now;
-        avatarGroup.rotation.y += dtSec * 0.65;
+        avatarSlot.rotation.y += dtSec * 0.65;
         renderer?.render(scene, camera);
         rafId = window.requestAnimationFrame(renderTick);
       };
@@ -144,9 +149,24 @@ function CitizenDeskMiniViewport({
       if (rafId !== 0) {
         window.cancelAnimationFrame(rafId);
       }
+      avatarSlotRef.current = null;
       renderer?.dispose();
       disposeObjectSubtree(scene);
       scene.clear();
+    };
+  }, []);
+
+  // Swap only the floating-head avatar mesh when the selected citizen changes.
+  useEffect(() => {
+    const slot = avatarSlotRef.current;
+    if (!slot) {
+      return;
+    }
+    const avatarGroup = buildCitizenAvatarGroup(avatarSpec);
+    slot.add(avatarGroup);
+    return () => {
+      slot.remove(avatarGroup);
+      disposeObjectSubtree(avatarGroup);
     };
   }, [avatarSpec]);
 
