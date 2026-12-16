@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: botworld-postgres
+    restart: unless-stopped
+    ports:
+      - '5432:5432'
+    environment:
+      POSTGRES_USER: botworld
+      POSTGRES_PASSWORD: botworld
+      POSTGRES_DB: botworld_test
+    volumes:
+      - botworld_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U botworld -d botworld_test']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: botworld-redis
+    restart: unless-stopped
+    ports:
+      - '6379:6379'
+    volumes:
+      - botworld_redisdata:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    container_name: botworld-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    ports:
+      - '9000:9000'
+      - '9001:9001'
+    environment:
+      MINIO_ROOT_USER: botworld
+      MINIO_ROOT_PASSWORD: botworld_minio_secret
+    volumes:
+      - botworld_miniodata:/data
+
+volumes:
+  botworld_pgdata:
+  botworld_redisdata:
+  botworld_miniodata:
