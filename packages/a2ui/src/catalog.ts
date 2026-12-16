@@ -7,11 +7,16 @@
  */
 
 import {
+  ApprovalRequestStatusSchema,
   DELIVERABLE_STAGES,
   DeliverableStageSchema,
+  FlowDomainSchema,
+  FunnelVariantMetricsSchema,
+  ProcessVariantMetricsSchema,
   TelemetryWeatherSchema,
   UtilityGridKindSchema,
   UtilityGridStatusSchema,
+  WorkVisaStatusSchema,
 } from '@botworld/shared';
 import { z } from 'zod';
 
@@ -719,6 +724,55 @@ export const FlowBlueprintDomainSchema = z.enum([
 
 export type FlowBlueprintDomain = z.infer<typeof FlowBlueprintDomainSchema>;
 
+export const EXPERIMENT_RECOMMENDATIONS = [
+  'COLLECTING_SAMPLE',
+  'INCONCLUSIVE',
+  'WINNER_READY',
+] as const;
+
+export const ExperimentRecommendationSchema = z.enum(EXPERIMENT_RECOMMENDATIONS);
+export type ExperimentRecommendation = z.infer<typeof ExperimentRecommendationSchema>;
+
+export const ExperimentVariantEvaluationSchema = z.object({
+  variantId: z.string().min(1),
+  name: z.string().min(1),
+  sampleSize: z.number().int().nonnegative(),
+  funnelMetrics: FunnelVariantMetricsSchema.optional(),
+  processMetrics: ProcessVariantMetricsSchema.optional(),
+});
+
+export type ExperimentVariantEvaluation = z.infer<
+  typeof ExperimentVariantEvaluationSchema
+>;
+
+export const ExperimentEvaluationReportSchema = z.object({
+  blueprintId: z.string().min(1),
+  domain: FlowDomainSchema,
+  recommendation: ExperimentRecommendationSchema,
+  winningVariantId: z.string().min(1).optional(),
+  confidence01: z.number().min(0).max(1),
+  title: z.string().min(1).optional(),
+  variants: z.array(ExperimentVariantEvaluationSchema),
+});
+
+export type ExperimentEvaluationReport = z.infer<
+  typeof ExperimentEvaluationReportSchema
+>;
+
+export const FlowBlueprintExperimentVariantCardItemSchema = z
+  .object({
+    variantId: z.string().min(1),
+    name: z.string().min(1).max(120),
+    sampleSize: z.number().int().nonnegative(),
+    funnelMetrics: FunnelVariantMetricsSchema.optional(),
+    processMetrics: ProcessVariantMetricsSchema.optional(),
+  })
+  .strict();
+
+export type FlowBlueprintExperimentVariantCardItem = z.infer<
+  typeof FlowBlueprintExperimentVariantCardItemSchema
+>;
+
 export const FlowBlueprintExperimentCardPropsSchema = z
   .object({
     blueprintId: z.string().min(1),
@@ -730,6 +784,10 @@ export const FlowBlueprintExperimentCardPropsSchema = z
     variantAValue: z.union([z.string().max(80), z.number()]),
     variantBValue: z.union([z.string().max(80), z.number()]),
     winnerVariant: z.enum(['A', 'B', 'INCONCLUSIVE']).optional(),
+    recommendation: ExperimentRecommendationSchema.optional(),
+    winningVariantId: z.string().min(1).optional(),
+    confidence01: z.number().min(0).max(1).optional(),
+    variants: z.array(FlowBlueprintExperimentVariantCardItemSchema).optional(),
     actions: z.array(A2uiCardActionSchema).optional(),
   })
   .strict();
@@ -746,6 +804,9 @@ export const ApprovalGateCardPropsSchema = z
     requestedByOccupantId: z.string().min(1),
     workspaceId: z.string().min(1),
     deliverableCode: z.string().regex(/^DLV-[A-Za-z0-9_-]+$/).optional(),
+    actionKey: z.string().min(1).max(120).optional(),
+    status: ApprovalRequestStatusSchema.optional(),
+    spendCredits: z.number().int().nonnegative().optional(),
     riskLevel: z.enum(['LOW', 'MEDIUM', 'HIGH']).optional(),
     actions: z.array(A2uiCardActionSchema).optional(),
   })
@@ -781,11 +842,13 @@ export type CivicUtilityHealthCardProps = z.infer<
 export const JointVentureVisaCardPropsSchema = z
   .object({
     treatyId: z.string().min(1),
+    visaId: z.string().min(1).optional(),
     embassyName: z.string().min(1).max(140),
     hostWorkspaceId: z.string().min(1),
     partnerWorkspaceId: z.string().min(1),
-    status: z.enum(['PROPOSED', 'ACTIVE', 'REVOKED']),
+    status: z.enum(['PROPOSED', ...WorkVisaStatusSchema.options]),
     sharedDeliverableCodes: z.array(z.string().regex(/^DLV-[A-Za-z0-9_-]+$/)).optional(),
+    allowedActions: z.array(z.string().min(1).max(120)).optional(),
     visitingOccupantId: z.string().min(1).optional(),
     expiresAtMs: z.number().nonnegative().optional(),
     actions: z.array(A2uiCardActionSchema).optional(),

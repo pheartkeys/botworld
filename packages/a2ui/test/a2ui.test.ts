@@ -4,10 +4,14 @@ import {
   BOTWORLD_OPS_CATALOG_ID,
   BOTWORLD_OPS_CATALOG_V2,
   MAX_INLINE_PROSE_CHARS,
+  buildApprovalGateSurface,
   buildDeliverablePassportSurface,
+  buildFlowExperimentSurface,
+  buildJointVentureVisaSurface,
   compileAgentOutputToA2ui,
   containsUnsafeMarkup,
   validateA2uiEnvelope,
+  type ExperimentEvaluationReport,
 } from '../src/index.js';
 
 describe('A2UI v1.0 Wire Envelope & Zero-Wall-of-Text Compiler', () => {
@@ -545,5 +549,464 @@ describe('A2UI v1.0 Wire Envelope & Zero-Wall-of-Text Compiler', () => {
       { nowMs: 5_000_000, isBottlenecked: true },
     );
     expect(getProps(archivedPassport).isBottlenecked).toBe(false);
+  });
+
+  it('builds ApprovalGateCard A2UI stream with 403 prompt, human actions, and XSS/280-char guards', () => {
+    const stream = buildApprovalGateSurface('surf-gate-1', {
+      id: 'appr-99',
+      workspaceId: 'ws-1',
+      actorOccupantId: 'bot-2',
+      actionKey: 'Blueprint.PublishPublic',
+      deliverableCode: 'DLV-501',
+      spendCredits: 120,
+      summary: 'Publish 24h Client Fulfillment Showroom',
+      status: 'PENDING',
+      createdAtMs: 1000,
+    });
+
+    expect(stream.map((e) => e.type)).toEqual([
+      'surfaceUpdate',
+      'dataModelUpdate',
+      'beginRendering',
+    ]);
+    for (const env of stream) {
+      expect(() => validateA2uiEnvelope(env)).not.toThrow();
+    }
+
+    const surface = stream[0];
+    if (surface.type !== 'surfaceUpdate') {
+      throw new Error('Expected surfaceUpdate');
+    }
+    expect(surface.components[0].component).toBe('ApprovalGateCard');
+    const props = surface.components[0].props as {
+      approvalId: string;
+      title: string;
+      summary: string;
+      requestedByOccupantId: string;
+      workspaceId: string;
+      deliverableCode?: string;
+      actionKey?: string;
+      status?: string;
+      spendCredits?: number;
+      actions?: Array<{
+        actionId: string;
+        label: string;
+        requiresHumanSession?: boolean;
+        disabled?: boolean;
+      }>;
+    };
+    expect(props.approvalId).toBe('appr-99');
+    expect(props.title).toMatch(/HTTP 403 • Human Approval Required/i);
+    expect(props.summary).toBe('Publish 24h Client Fulfillment Showroom');
+    expect(props.requestedByOccupantId).toBe('bot-2');
+    expect(props.workspaceId).toBe('ws-1');
+    expect(props.deliverableCode).toBe('DLV-501');
+    expect(props.actionKey).toBe('Blueprint.PublishPublic');
+    expect(props.status).toBe('PENDING');
+    expect(props.spendCredits).toBe(120);
+    expect(props.actions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          actionId: 'approve_gate_request',
+          label: 'Approve Once',
+          requiresHumanSession: true,
+          disabled: false,
+        }),
+        expect.objectContaining({
+          actionId: 'reject_gate_request',
+          requiresHumanSession: true,
+          disabled: false,
+        }),
+      ]),
+    );
+
+    const longXssSummary =
+      'Verify CPA < $61 before releasing **outbound** batch ' +
+      'with deterministic QA proof across all channels. '.repeat(7) +
+      '<script>alert("xss")</script> javascript:alert(1) <img src=x onerror=alert(1)>';
+    const sanitizedStream = buildApprovalGateSurface('surf-gate-xss', {
+      id: 'appr-100',
+      workspaceId: 'ws-1',
+      actorOccupantId: 'bot-2',
+      actionKey: 'Outbound.SendBatch',
+      summary: longXssSummary,
+      status: 'APPROVED',
+      createdAtMs: 2000,
+    });
+    for (const env of sanitizedStream) {
+      expect(() => validateA2uiEnvelope(env)).not.toThrow();
+    }
+    const serialized = JSON.stringify(sanitizedStream);
+    expect(serialized).not.toContain('<script>');
+    expect(serialized).not.toContain('onerror=');
+    expect(serialized).not.toContain('javascript:');
+    expect(serialized).toContain('CPA < $61');
+
+    const sanitizedSurface = sanitizedStream[0];
+    const sanitizedDataModel = sanitizedStream[1];
+    if (
+      sanitizedSurface.type !== 'surfaceUpdate' ||
+      sanitizedDataModel.type !== 'dataModelUpdate'
+    ) {
+      throw new Error('Expected surfaceUpdate and dataModelUpdate');
+    }
+    const sanitizedProps = sanitizedSurface.components[0].props as {
+      summary: string;
+      actions?: Array<{ disabled?: boolean }>;
+    };
+    expect(sanitizedProps.summary.length).toBeLessThanOrEqual(MAX_INLINE_PROSE_CHARS);
+    expect(sanitizedProps.actions?.every((a) => a.disabled === true)).toBe(true);
+    const fullReq = sanitizedDataModel.dataModel.approvalRequest as { summary: string };
+    expect(fullReq.summary.length).toBeGreaterThan(MAX_INLINE_PROSE_CHARS);
+  });
+
+  it('builds JointVentureVisaCard A2UI stream supporting optional treatyId, EXPIRED status, revoke action, and XSS/length sanitization', () => {
+    const stream = buildJointVentureVisaSurface(
+      'surf-visa-1',
+      {
+        id: 'visa-7',
+        hostWorkspaceId: 'ws-host',
+        homeWorkspaceId: 'ws-partner',
+        botOccupantId: 'bot-envoy',
+        allowedActions: ['deliverables.advance'],
+        allowedDeliverableCodes: ['DLV-901'],
+        status: 'ACTIVE',
+        issuedAtMs: 1000,
+        expiresAtMs: 90_000,
+      },
+      'Helios x Atlas Embassy',
+    );
+
+    expect(stream.map((e) => e.type)).toEqual([
+      'surfaceUpdate',
+      'dataModelUpdate',
+      'beginRendering',
+    ]);
+    for (const env of stream) {
+      expect(() => validateA2uiEnvelope(env)).not.toThrow();
+    }
+
+    const surface = stream[0];
+    if (surface.type !== 'surfaceUpdate') {
+      throw new Error('Expected surfaceUpdate');
+    }
+    expect(surface.components[0].component).toBe('JointVentureVisaCard');
+    const props = surface.components[0].props as {
+      treatyId: string;
+      visaId?: string;
+      embassyName: string;
+      hostWorkspaceId: string;
+      partnerWorkspaceId: string;
+      status: string;
+      sharedDeliverableCodes?: string[];
+      visitingOccupantId?: string;
+      expiresAtMs?: number;
+      actions?: Array<{
+        actionId: string;
+        label: string;
+        requiresHumanSession?: boolean;
+        disabled?: boolean;
+      }>;
+    };
+    expect(props.embassyName).toBe('Helios x Atlas Embassy');
+    expect(props.treatyId).toBe('visa-7');
+    expect(props.visaId).toBe('visa-7');
+    expect(props.hostWorkspaceId).toBe('ws-host');
+    expect(props.partnerWorkspaceId).toBe('ws-partner');
+    expect(props.visitingOccupantId).toBe('bot-envoy');
+    expect(props.sharedDeliverableCodes).toEqual(['DLV-901']);
+    expect(props.status).toBe('ACTIVE');
+    expect(props.actions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          actionId: 'revoke_work_visa',
+          label: 'Revoke Work Visa',
+          requiresHumanSession: true,
+          disabled: false,
+        }),
+      ]),
+    );
+
+    const expiredXssStream = buildJointVentureVisaSurface(
+      'surf-visa-expired',
+      {
+        id: 'visa-8',
+        treatyId: 'treaty-8',
+        hostWorkspaceId: 'ws-host',
+        homeWorkspaceId: 'ws-partner',
+        botOccupantId: 'bot-envoy-2',
+        allowedActions: ['deliverables.advance <script>evil()</script>'],
+        allowedDeliverableCodes: ['DLV-902'],
+        status: 'EXPIRED',
+        issuedAtMs: 1000,
+        expiresAtMs: 2000,
+      },
+      `<b >Overlong Embassy</b> ${'Northstar Alliance '.repeat(20)} onerror=alert(1)`,
+    );
+    for (const env of expiredXssStream) {
+      expect(() => validateA2uiEnvelope(env)).not.toThrow();
+    }
+    const expiredSerialized = JSON.stringify(expiredXssStream);
+    expect(expiredSerialized).not.toContain('<script>');
+    expect(expiredSerialized).not.toContain('onerror=');
+    const expiredSurface = expiredXssStream[0];
+    if (expiredSurface.type !== 'surfaceUpdate') {
+      throw new Error('Expected surfaceUpdate');
+    }
+    const expiredProps = expiredSurface.components[0].props as {
+      embassyName: string;
+      status: string;
+      actions?: Array<{ disabled?: boolean }>;
+    };
+    expect(expiredProps.status).toBe('EXPIRED');
+    expect(expiredProps.embassyName.length).toBeLessThanOrEqual(140);
+    expect(expiredProps.actions?.every((a) => a.disabled === true)).toBe(true);
+  });
+
+  it('builds FlowBlueprintExperimentCard A2UI streams for SALES_FUNNEL, OPERATIONAL_PROCESS, HYBRID_VALUE_STREAM, and XSS/length guards', () => {
+    const sopReport: ExperimentEvaluationReport = {
+      blueprintId: 'bp-sop-1',
+      domain: 'OPERATIONAL_PROCESS',
+      recommendation: 'WINNER_READY',
+      winningVariantId: 'var-b',
+      confidence01: 0.98,
+      variants: [
+        {
+          variantId: 'var-a',
+          name: 'Control A',
+          sampleSize: 40,
+          processMetrics: {
+            meanCycleTimeMs: 9500,
+            meanQueueWaitMs: 4000,
+            reworkRate: 0.3,
+            slaHitRate: 0.55,
+          },
+        },
+        {
+          variantId: 'var-b',
+          name: 'Parallel QA B',
+          sampleSize: 40,
+          processMetrics: {
+            meanCycleTimeMs: 3200,
+            meanQueueWaitMs: 600,
+            reworkRate: 0.02,
+            slaHitRate: 0.97,
+          },
+        },
+      ],
+    };
+
+    const sopStream = buildFlowExperimentSurface('surf-exp-sop', sopReport);
+    expect(sopStream.map((e) => e.type)).toEqual([
+      'surfaceUpdate',
+      'dataModelUpdate',
+      'beginRendering',
+    ]);
+    for (const env of sopStream) {
+      expect(() => validateA2uiEnvelope(env)).not.toThrow();
+    }
+    const sopSurface = sopStream[0];
+    if (sopSurface.type !== 'surfaceUpdate') {
+      throw new Error('Expected surfaceUpdate');
+    }
+    expect(sopSurface.components[0].component).toBe('FlowBlueprintExperimentCard');
+    const sopProps = sopSurface.components[0].props as {
+      blueprintId: string;
+      domain: string;
+      variantALabel: string;
+      variantBLabel: string;
+      variantAValue: string;
+      variantBValue: string;
+      winnerVariant?: string;
+      recommendation?: string;
+      winningVariantId?: string;
+      confidence01?: number;
+      actions?: Array<{
+        actionId: string;
+        label: string;
+        requiresHumanSession?: boolean;
+        disabled?: boolean;
+      }>;
+    };
+    expect(sopProps.variantALabel).toBe('Control A');
+    expect(sopProps.variantBLabel).toBe('Parallel QA B');
+    expect(sopProps.variantBValue).toContain('97% SLA');
+    expect(sopProps.winnerVariant).toBe('B');
+    expect(sopProps.recommendation).toBe('WINNER_READY');
+    expect(sopProps.winningVariantId).toBe('var-b');
+    expect(sopProps.confidence01).toBe(0.98);
+    expect(sopProps.actions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          actionId: 'promote_winning_variant',
+          label: 'Promote Winning Variant',
+          requiresHumanSession: true,
+          disabled: false,
+        }),
+      ]),
+    );
+
+    const funnelStream = buildFlowExperimentSurface('surf-exp-funnel', {
+      blueprintId: 'bp-funnel-1',
+      domain: 'SALES_FUNNEL',
+      recommendation: 'COLLECTING_SAMPLE',
+      confidence01: 0.42,
+      variants: [
+        {
+          variantId: 'var-a',
+          name: 'Hero A',
+          sampleSize: 12,
+          funnelMetrics: { cvr: 0.1, aovCents: 4900, conversions: 1, totalRevenueCents: 4900 },
+        },
+        {
+          variantId: 'var-b',
+          name: 'Hero B',
+          sampleSize: 12,
+          funnelMetrics: { cvr: 0.5, aovCents: 9900, conversions: 6, totalRevenueCents: 59400 },
+        },
+      ],
+    });
+    for (const env of funnelStream) {
+      expect(() => validateA2uiEnvelope(env)).not.toThrow();
+    }
+    const funnelSurface = funnelStream[0];
+    if (funnelSurface.type !== 'surfaceUpdate') {
+      throw new Error('Expected surfaceUpdate');
+    }
+    const funnelProps = funnelSurface.components[0].props as {
+      variantAValue: string;
+      variantBValue: string;
+      winnerVariant?: string;
+      actions?: Array<{ actionId: string; disabled?: boolean }>;
+    };
+    expect(funnelProps.variantBValue).toContain('CVR');
+    expect(funnelProps.variantBValue).toContain('AOV');
+    expect(funnelProps.winnerVariant).toBeUndefined();
+    expect(funnelProps.actions?.[0]?.disabled).toBe(true);
+
+    const hybridXssStream = buildFlowExperimentSurface('surf-exp-hybrid', {
+      blueprintId: 'bp-hybrid-1',
+      domain: 'HYBRID_VALUE_STREAM',
+      recommendation: 'INCONCLUSIVE',
+      confidence01: 0.65,
+      variants: [
+        {
+          variantId: 'var-a',
+          name: `<script>bad()</script> **Hybrid** ${'LongVariantName '.repeat(20)}`,
+          sampleSize: 35,
+          funnelMetrics: { cvr: 0.25, aovCents: 15000 },
+          processMetrics: {
+            meanCycleTimeMs: 4200,
+            meanQueueWaitMs: 800,
+            reworkRate: 0.05,
+            slaHitRate: 0.92,
+          },
+        },
+        {
+          variantId: 'var-b',
+          name: 'Hybrid Challenger CPA < $61 javascript:alert(1)',
+          sampleSize: 35,
+          funnelMetrics: { cvr: 0.27, aovCents: 15500 },
+          processMetrics: {
+            meanCycleTimeMs: 4100,
+            meanQueueWaitMs: 750,
+            reworkRate: 0.04,
+            slaHitRate: 0.94,
+          },
+        },
+      ],
+    });
+    for (const env of hybridXssStream) {
+      expect(() => validateA2uiEnvelope(env)).not.toThrow();
+    }
+    const hybridSerialized = JSON.stringify(hybridXssStream);
+    expect(hybridSerialized).not.toContain('<script>');
+    expect(hybridSerialized).not.toContain('javascript:');
+    expect(hybridSerialized).toContain('CPA < $61');
+    const hybridSurface = hybridXssStream[0];
+    if (hybridSurface.type !== 'surfaceUpdate') {
+      throw new Error('Expected surfaceUpdate');
+    }
+    const hybridProps = hybridSurface.components[0].props as {
+      title: string;
+      variantALabel: string;
+      variantBLabel: string;
+      winnerVariant?: string;
+      actions?: Array<{ disabled?: boolean }>;
+    };
+    expect(hybridProps.title.length).toBeLessThanOrEqual(MAX_INLINE_PROSE_CHARS);
+    expect(hybridProps.variantALabel.length).toBeLessThanOrEqual(120);
+    expect(hybridProps.winnerVariant).toBe('INCONCLUSIVE');
+    expect(hybridProps.actions?.[0]?.disabled).toBe(true);
+
+    // Omitted embassyName fallback, 3-variant winner-B promotion, empty surfaceId rejection, and .strict() unknown prop rejection
+    const defaultEmbassyStream = buildJointVentureVisaSurface('surf-visa-default', {
+      id: 'visa-9',
+      hostWorkspaceId: 'ws-alpha',
+      homeWorkspaceId: 'ws-beta',
+      botOccupantId: 'bot-envoy-3',
+      allowedActions: [],
+      allowedDeliverableCodes: [],
+      status: 'REVOKED',
+      issuedAtMs: 1000,
+      expiresAtMs: 5000,
+    });
+    expect(
+      (
+        (defaultEmbassyStream[0] as Extract<typeof defaultEmbassyStream[number], { type: 'surfaceUpdate' }>)
+          .components[0].props as { embassyName: string }
+      ).embassyName,
+    ).toBe('ws-alpha x ws-beta Embassy');
+
+    const threeVariantWin = buildFlowExperimentSurface('surf-exp-3var', {
+      blueprintId: 'bp-3var',
+      domain: 'SALES_FUNNEL',
+      recommendation: 'WINNER_READY',
+      winningVariantId: 'var-c',
+      confidence01: 0.99,
+      variants: [
+        { variantId: 'var-a', name: 'Control', sampleSize: 50, funnelMetrics: { cvr: 0.08, aovCents: 4900 } },
+        { variantId: 'var-b', name: 'Challenger B', sampleSize: 50, funnelMetrics: { cvr: 0.1, aovCents: 4900 } },
+        { variantId: 'var-c', name: 'Challenger C', sampleSize: 50, funnelMetrics: { cvr: 0.35, aovCents: 9900 } },
+      ],
+    });
+    const threeVarProps = (
+      threeVariantWin[0] as Extract<typeof threeVariantWin[number], { type: 'surfaceUpdate' }>
+    ).components[0].props as { variantBLabel: string; winnerVariant?: string; variants?: unknown[] };
+    expect(threeVarProps.variantBLabel).toBe('Challenger C');
+    expect(threeVarProps.winnerVariant).toBe('B');
+    expect(threeVarProps.variants).toHaveLength(3);
+
+    expect(() =>
+      buildApprovalGateSurface('   ', {
+        id: 'appr-bad',
+        workspaceId: 'ws-1',
+        actorOccupantId: 'bot-1',
+        actionKey: 'Test',
+        summary: 'Test',
+        status: 'PENDING',
+        createdAtMs: 1,
+      }),
+    ).toThrow();
+    expect(() =>
+      validateA2uiEnvelope({
+        type: 'surfaceUpdate',
+        surfaceId: 'surf-strict-gate',
+        components: [
+          {
+            id: 'root',
+            component: 'ApprovalGateCard',
+            props: {
+              approvalId: 'a1',
+              title: 'Gate',
+              summary: 'Summary',
+              requestedByOccupantId: 'bot-1',
+              workspaceId: 'ws-1',
+              dangerouslySetInnerHTML: { __html: 'x' },
+            },
+          },
+        ],
+      }),
+    ).toThrow();
   });
 });
