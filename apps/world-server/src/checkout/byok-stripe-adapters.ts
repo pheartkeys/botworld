@@ -224,7 +224,9 @@ function validateRedirectUrl(rawUrl: string, fieldName: string): string {
       400,
     );
   }
-  return parsed.toString();
+  return parsed
+    .toString()
+    .replace(/%7BCHECKOUT_SESSION_ID%7D/gi, '{CHECKOUT_SESSION_ID}');
 }
 
 function buildDiscountedLineItems(
@@ -280,6 +282,7 @@ export interface LiveByokStripeHttpAdapterOptions {
   decryptSecretKey?: (encryptedSecretKey: string) => string;
   defaultSuccessUrl?: string;
   defaultCancelUrl?: string;
+  timeoutMs?: number;
 }
 
 /**
@@ -293,6 +296,7 @@ export class LiveByokStripeHttpAdapter implements ByokStripeAdapter {
   private readonly customDecryptSecretKey?: (encryptedSecretKey: string) => string;
   private readonly defaultSuccessUrl: string;
   private readonly defaultCancelUrl: string;
+  private readonly timeoutMs: number;
 
   constructor(options: LiveByokStripeHttpAdapterOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -304,6 +308,7 @@ export class LiveByokStripeHttpAdapter implements ByokStripeAdapter {
       'https://app.botworld.local/checkout/success?session_id={CHECKOUT_SESSION_ID}';
     this.defaultCancelUrl =
       options.defaultCancelUrl ?? 'https://app.botworld.local/checkout/cancel';
+    this.timeoutMs = options.timeoutMs ?? 15_000;
   }
 
   async createCheckoutSession(
@@ -376,6 +381,7 @@ export class LiveByokStripeHttpAdapter implements ByokStripeAdapter {
           'idempotency-key': `${input.workspaceId}:${input.idempotencyKey}`,
         },
         body: params.toString(),
+        signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (err) {
       const msg = err instanceof Error ? scrubStripeSecrets(err.message) : 'Network failure';

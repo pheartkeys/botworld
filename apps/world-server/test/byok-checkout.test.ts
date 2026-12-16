@@ -655,9 +655,13 @@ describe('Clean-Room Non-Custodial BYOK Stripe Checkout, Order Bumps & Coupons',
     expect(calledUrl).toBe(STRIPE_CHECKOUT_SESSIONS_ENDPOINT);
     expect(calledUrl).toBe('https://api.stripe.com/v1/checkout/sessions');
     expect(requestInit?.method).toBe('POST');
+    expect(requestInit?.signal).toBeInstanceOf(AbortSignal);
     const headers = requestInit?.headers as Record<string, string>;
     expect(headers.authorization).toBe('Bearer sk_live_secret_do_not_leak');
     const formParams = new URLSearchParams(String(requestInit?.body));
+    expect(formParams.get('success_url')).toBe(
+      'https://app.botworld.local/checkout/success?session_id={CHECKOUT_SESSION_ID}',
+    );
     const unit0 = Number(formParams.get('line_items[0][price_data][unit_amount]'));
     const unit1 = Number(formParams.get('line_items[1][price_data][unit_amount]'));
     expect(unit0).toBeGreaterThanOrEqual(0);
@@ -665,7 +669,7 @@ describe('Clean-Room Non-Custodial BYOK Stripe Checkout, Order Bumps & Coupons',
     expect(unit0 + unit1).toBe(25_000);
     expect(session.stripeSessionId).toBe('cs_live_test_999');
 
-    // recordMeasuredConversion seam (Plan 5 BmlCampaignOrchestrator integration)
+    // recordMeasuredConversion seam: both 2-arg (tx, input) and 1-arg (input) overloads
     const measured = await withTenantContext(pool, { workspaceId: wsId }, (tx) =>
       liveService.recordMeasuredConversion(tx, {
         workspaceId: wsId,
@@ -674,6 +678,22 @@ describe('Clean-Room Non-Custodial BYOK Stripe Checkout, Order Bumps & Coupons',
       }),
     );
     expect(measured.revenueCents).toBe(25_000);
+
+    const measuredOneArg = await liveService.recordMeasuredConversion({
+      workspaceId: wsId,
+      blueprintId,
+      revenueCents: 49_000,
+      nowMs: 31_500,
+    });
+    expect(measuredOneArg.revenueCents).toBe(49_000);
+
+    const poolBackedService = new ByokStripeCheckoutService(liveAdapter, { dbPool: pool });
+    const measuredOneArgWithOrder = await poolBackedService.recordMeasuredConversion({
+      workspaceId: wsId,
+      orderId: session.orderId,
+      nowMs: 32_000,
+    });
+    expect(measuredOneArgWithOrder.revenueCents).toBe(25_000);
 
     // AES-256-GCM encryption roundtrip + wrong-key rejection + secret scrubbing on upstream error
     const aesMaster = 'master-encryption-key-32-chars-min';
@@ -991,5 +1011,422 @@ describe('Clean-Room Non-Custodial BYOK Stripe Checkout, Order Bumps & Coupons',
     expect(ownOrderGet.json().order.status).toBe('PAID');
 
     await app.close();
+  });
+
+  it('rolls_back_savepoint_on_live_Stripe_failure_rejects_null_live_session_and_enforces_409_idempotency_mismatch', async () => {
+    const { blueprintId, variantId } = await seedBlueprintAndVariant(
+      wsId,
+      'savepoint-and-idempotency-stream',
+    );
+
+    let callCount = 0;
+    const flakyFetch = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: 'Upstream 503 temporary outage' } }),
+          { status: 503, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: 'cs_live_recovered_1',
+          url: 'https://checkout.stripe.com/c/pay/cs_live_recovered_1',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+
+    const flakyLiveService = new ByokStripeCheckoutService(
+      new LiveByokStripeHttpAdapter({ fetchImpl: flakyFetch, timeoutMs: 5_000 }),
+    );
+
+    await withTenantContext(pool, { workspaceId: wsId }, async (tx) => {
+      await CheckoutRepo.upsertByokStripeConfig(tx, {
+        workspaceId: wsId,
+        publishableKey: 'pk_live_savepoint',
+        encryptedSecretKey: 'enc:sk_live_savepoint_123',
+        webhookSigningSecret: 'whsec_savepoint',
+      });
+      const offer = await CheckoutRepo.insertOffer(tx, {
+        workspaceId: wsId,
+        blueprintId,
+        title: 'Savepoint Offer',
+        currency: 'USD',
+        priceCents: 18_000,
+      });
+      const bump = await CheckoutRepo.insertOrderBump(tx, {
+        workspaceId: wsId,
+        offerId: offer.id,
+        title: 'Savepoint Bump',
+        currency: 'USD',
+        priceCents: 2_000,
+      });
+      await CheckoutRepo.insertCoupon(tx, {
+        workspaceId: wsId,
+        code: 'SAVEPOINT1',
+        kind: 'PERCENT_BPS',
+        percentBps: 1_000,
+        currency: 'USD',
+        maxRedemptions: 1,
+      });
+
+      // Attempt 1 throws in LiveByokStripeHttpAdapter -> SAVEPOINT rolls back order & coupon redemption
+      await expect(
+        flakyLiveService.createCheckoutSession(tx, {
+          workspaceId: wsId,
+          blueprintId,
+          variantId,
+          offerId: offer.id,
+          selectedOrderBumpIds: [bump.id],
+          couponCode: 'SAVEPOINT1',
+          customerEmail: 'buyer@savepoint.example',
+          idempotencyKey: 'sp-retry-1',
+          nowMs: 60_000,
+        }),
+      ).rejects.toThrow(InvalidCouponOrCheckoutError);
+
+      const couponAfterFail = await CheckoutRepo.getCouponByCode(tx, 'SAVEPOINT1');
+      expect(couponAfterFail?.redemptionCount).toBe(0);
+      const orderAfterFail = await CheckoutRepo.getCheckoutOrderByIdempotencyKey(
+        tx,
+        'sp-retry-1',
+      );
+      expect(orderAfterFail).toBeNull();
+
+      // Attempt 2 with same idempotencyKey inside the same tx succeeds cleanly
+      const recovered = await flakyLiveService.createCheckoutSession(tx, {
+        workspaceId: wsId,
+        blueprintId,
+        variantId,
+        offerId: offer.id,
+        selectedOrderBumpIds: [bump.id],
+        couponCode: 'SAVEPOINT1',
+        customerEmail: 'buyer@savepoint.example',
+        idempotencyKey: 'sp-retry-1',
+        nowMs: 60_500,
+      });
+      expect(recovered.stripeSessionId).toBe('cs_live_recovered_1');
+      expect(recovered.quote.totalCents).toBe(18_000);
+
+      const couponAfterSuccess = await CheckoutRepo.getCouponByCode(tx, 'SAVEPOINT1');
+      expect(couponAfterSuccess?.redemptionCount).toBe(1);
+
+      // Upfront selectedOrderBumpIds validation rejects duplicate/invalid bump IDs even for existing idempotencyKey
+      await expect(
+        flakyLiveService.createCheckoutSession(tx, {
+          workspaceId: wsId,
+          blueprintId,
+          variantId,
+          offerId: offer.id,
+          selectedOrderBumpIds: [bump.id, bump.id],
+          couponCode: 'SAVEPOINT1',
+          customerEmail: 'buyer@savepoint.example',
+          idempotencyKey: 'sp-retry-1',
+          nowMs: 60_600,
+        }),
+      ).rejects.toMatchObject({
+        name: 'InvalidCouponOrCheckoutError',
+        statusCode: 400,
+      });
+
+      // Reusing idempotencyKey with different customerEmail, bumps, or coupon throws 409
+      await expect(
+        flakyLiveService.createCheckoutSession(tx, {
+          workspaceId: wsId,
+          blueprintId,
+          variantId,
+          offerId: offer.id,
+          selectedOrderBumpIds: [bump.id],
+          couponCode: 'SAVEPOINT1',
+          customerEmail: 'attacker@other.example',
+          idempotencyKey: 'sp-retry-1',
+          nowMs: 60_700,
+        }),
+      ).rejects.toMatchObject({
+        name: 'InvalidCouponOrCheckoutError',
+        statusCode: 409,
+      });
+
+      await expect(
+        flakyLiveService.createCheckoutSession(tx, {
+          workspaceId: wsId,
+          blueprintId,
+          variantId,
+          offerId: offer.id,
+          selectedOrderBumpIds: [],
+          couponCode: 'SAVEPOINT1',
+          customerEmail: 'buyer@savepoint.example',
+          idempotencyKey: 'sp-retry-1',
+          nowMs: 60_800,
+        }),
+      ).rejects.toMatchObject({
+        name: 'InvalidCouponOrCheckoutError',
+        statusCode: 409,
+      });
+
+      await expect(
+        flakyLiveService.createCheckoutSession(tx, {
+          workspaceId: wsId,
+          blueprintId,
+          variantId,
+          offerId: offer.id,
+          selectedOrderBumpIds: [bump.id],
+          customerEmail: 'buyer@savepoint.example',
+          idempotencyKey: 'sp-retry-1',
+          nowMs: 60_900,
+        }),
+      ).rejects.toMatchObject({
+        name: 'InvalidCouponOrCheckoutError',
+        statusCode: 409,
+      });
+
+      // Existing order with NULL stripe_session_id in LIVE mode never fabricates cs_sbx_*
+      await CheckoutRepo.insertCheckoutOrder(tx, {
+        workspaceId: wsId,
+        blueprintId,
+        variantId,
+        offerId: offer.id,
+        customerEmail: 'nullsess@acme.example',
+        totalCents: 18_000,
+        currency: 'USD',
+        status: 'PENDING',
+        idempotencyKey: 'null-live-sess-key',
+        nowMs: 61_000,
+      });
+      await expect(
+        flakyLiveService.createCheckoutSession(tx, {
+          workspaceId: wsId,
+          blueprintId,
+          variantId,
+          offerId: offer.id,
+          selectedOrderBumpIds: [],
+          customerEmail: 'nullsess@acme.example',
+          idempotencyKey: 'null-live-sess-key',
+          nowMs: 61_100,
+        }),
+      ).rejects.toThrow(InvalidCouponOrCheckoutError);
+    });
+  });
+
+  it('refuses_plaintext_BYOK_secret_without_encryption_key_and_safely_retries_onOrderPaid_and_atomic_PAID_transition', async () => {
+    const wsRetry = '16163333-3333-4333-8333-111111111111';
+    const { blueprintId, variantId } = await seedBlueprintAndVariant(
+      wsRetry,
+      'retry-and-plaintext-guard',
+    );
+    const humanToken = issueHumanSessionToken(
+      { occupantId: 'human-retry-1', workspaceId: wsRetry },
+      signingSecret,
+    );
+
+    // 1. Server WITHOUT byokEncryptionKey refuses plaintext sk_live_* (never stores plaintext)
+    const unencryptedApp = Fastify();
+    const prevEnvKey = process.env.BOTWORLD_BYOK_ENCRYPTION_KEY;
+    delete process.env.BOTWORLD_BYOK_ENCRYPTION_KEY;
+    try {
+      await registerByokCheckoutRoutes(unencryptedApp, {
+        dbPool: pool,
+        authConfig: { mode: 'live', approvalSigningSecret: signingSecret },
+        checkoutService: service,
+      });
+
+      const rejectedPlaintext = await unencryptedApp.inject({
+        method: 'PUT',
+        url: '/api/checkout/config',
+        headers: { authorization: `Bearer ${humanToken}` },
+        payload: {
+          publishableKey: 'pk_live_no_key',
+          encryptedSecretKey: 'sk_live_plaintext_must_fail',
+          webhookSigningSecret: 'whsec_no_key',
+        },
+      });
+      expect(rejectedPlaintext.statusCode).toBe(500);
+      expect(rejectedPlaintext.json().code).toBe('BYOK_STRIPE_NOT_CONFIGURED');
+
+      const storedAfterReject = await withTenantContext(
+        pool,
+        { workspaceId: wsRetry },
+        (tx) => CheckoutRepo.getByokStripeConfig(tx, wsRetry),
+      );
+      expect(storedAfterReject).toBeNull();
+    } finally {
+      if (prevEnvKey !== undefined) {
+        process.env.BOTWORLD_BYOK_ENCRYPTION_KEY = prevEnvKey;
+      }
+      await unencryptedApp.close();
+    }
+
+    // 2. Server WITH byokEncryptionKey encrypts plaintext sk_live_* to enc:v1:... and retries failed onOrderPaid
+    let handoffAttempts = 0;
+    const onOrderPaid = vi.fn(async () => {
+      handoffAttempts += 1;
+      if (handoffAttempts === 1) {
+        throw new Error('Transient CRM handoff failure');
+      }
+    });
+    const ts = 1_700_400_000;
+    const retryApp = Fastify();
+    await registerByokCheckoutRoutes(retryApp, {
+      dbPool: pool,
+      authConfig: { mode: 'live', approvalSigningSecret: signingSecret },
+      checkoutService: service,
+      byokEncryptionKey: 'byok-test-encryption-key-32-chars',
+      onOrderPaid,
+      nowMs: () => 70_000,
+      nowSec: () => ts + 5,
+    });
+
+    const webhookSecret = 'whsec_retry_handoff_secret';
+    const encryptedCfgRes = await retryApp.inject({
+      method: 'PUT',
+      url: '/api/checkout/config',
+      headers: { authorization: `Bearer ${humanToken}` },
+      payload: {
+        publishableKey: 'pk_live_encrypted',
+        encryptedSecretKey: 'sk_live_encrypted_at_rest_123',
+        webhookSigningSecret: webhookSecret,
+      },
+    });
+    expect(encryptedCfgRes.statusCode).toBe(200);
+    const storedEncryptedCfg = await withTenantContext(
+      pool,
+      { workspaceId: wsRetry },
+      (tx) => CheckoutRepo.getByokStripeConfig(tx, wsRetry),
+    );
+    expect(storedEncryptedCfg?.encryptedSecretKey.startsWith('enc:v1:')).toBe(true);
+    expect(storedEncryptedCfg?.encryptedSecretKey).not.toContain(
+      'sk_live_encrypted_at_rest_123',
+    );
+
+    const session = await withTenantContext(pool, { workspaceId: wsRetry }, async (tx) => {
+      const offer = await CheckoutRepo.insertOffer(tx, {
+        workspaceId: wsRetry,
+        blueprintId,
+        title: 'Retry Offer',
+        currency: 'USD',
+        priceCents: 30_000,
+      });
+      return service.createCheckoutSession(tx, {
+        workspaceId: wsRetry,
+        blueprintId,
+        variantId,
+        offerId: offer.id,
+        selectedOrderBumpIds: [],
+        customerEmail: 'retry@acme.example',
+        idempotencyKey: 'retry-order-1',
+        nowMs: 70_000,
+      });
+    });
+
+    const rawBody1 = JSON.stringify({
+      id: 'evt_handoff_retry_1',
+      type: 'checkout.session.completed',
+      data: { orderId: session.orderId, amountTotalCents: 30_000 },
+    });
+    const sig1 = createHmac('sha256', webhookSecret)
+      .update(`${ts}.${rawBody1}`)
+      .digest('hex');
+
+    // Delivery #1 transitions order PENDING->PAID and calls onOrderPaid, which throws -> 500
+    const delivery1 = await retryApp.inject({
+      method: 'POST',
+      url: `/api/webhooks/byok-stripe/${wsRetry}`,
+      headers: { 'content-type': 'application/json', 'stripe-signature': `t=${ts},v1=${sig1}` },
+      payload: rawBody1,
+    });
+    expect(delivery1.statusCode).toBe(500);
+    expect(onOrderPaid).toHaveBeenCalledTimes(1);
+
+    // Delivery #2 (same event -> alreadyProcessed: true in DB) STILL retries onOrderPaid and succeeds
+    const delivery2 = await retryApp.inject({
+      method: 'POST',
+      url: `/api/webhooks/byok-stripe/${wsRetry}`,
+      headers: { 'content-type': 'application/json', 'stripe-signature': `t=${ts},v1=${sig1}` },
+      payload: rawBody1,
+    });
+    expect(delivery2.statusCode).toBe(200);
+    expect(delivery2.json().alreadyProcessed).toBe(true);
+    expect(onOrderPaid).toHaveBeenCalledTimes(2);
+
+    // Delivery #3 does NOT re-invoke onOrderPaid now that retry succeeded
+    const delivery3 = await retryApp.inject({
+      method: 'POST',
+      url: `/api/webhooks/byok-stripe/${wsRetry}`,
+      headers: { 'content-type': 'application/json', 'stripe-signature': `t=${ts},v1=${sig1}` },
+      payload: rawBody1,
+    });
+    expect(delivery3.statusCode).toBe(200);
+    expect(onOrderPaid).toHaveBeenCalledTimes(2);
+
+    // Distinct event ID for same already-PAID order returns alreadyProcessed: true atomically
+    const rawBody2 = JSON.stringify({
+      id: 'evt_handoff_distinct_2',
+      type: 'checkout.session.completed',
+      data: { orderId: session.orderId, amountTotalCents: 30_000 },
+    });
+    const sig2 = createHmac('sha256', webhookSecret)
+      .update(`${ts}.${rawBody2}`)
+      .digest('hex');
+    const distinctDelivery = await service.verifyAndRecordByokWebhook(pool, {
+      workspaceId: wsRetry,
+      rawBody: rawBody2,
+      signatureHeader: `t=${ts},v1=${sig2}`,
+      nowSec: ts + 6,
+    });
+    expect(distinctDelivery.alreadyProcessed).toBe(true);
+
+    // Concurrent distinct events on a fresh PENDING order only transition PENDING -> PAID once
+    const session2 = await withTenantContext(pool, { workspaceId: wsRetry }, async (tx) => {
+      const offer = await CheckoutRepo.insertOffer(tx, {
+        workspaceId: wsRetry,
+        blueprintId,
+        title: 'Concurrent Webhook Offer',
+        currency: 'USD',
+        priceCents: 15_000,
+      });
+      return service.createCheckoutSession(tx, {
+        workspaceId: wsRetry,
+        blueprintId,
+        variantId,
+        offerId: offer.id,
+        selectedOrderBumpIds: [],
+        customerEmail: 'concurrent@acme.example',
+        idempotencyKey: 'concurrent-order-1',
+        nowMs: 71_000,
+      });
+    });
+
+    const evtA = JSON.stringify({
+      id: 'evt_concurrent_a',
+      type: 'checkout.session.completed',
+      data: { orderId: session2.orderId, amountTotalCents: 15_000 },
+    });
+    const evtB = JSON.stringify({
+      id: 'evt_concurrent_b',
+      type: 'checkout.session.completed',
+      data: { orderId: session2.orderId, amountTotalCents: 15_000 },
+    });
+    const sigA = createHmac('sha256', webhookSecret).update(`${ts}.${evtA}`).digest('hex');
+    const sigB = createHmac('sha256', webhookSecret).update(`${ts}.${evtB}`).digest('hex');
+
+    const [resA, resB] = await Promise.all([
+      service.verifyAndRecordByokWebhook(pool, {
+        workspaceId: wsRetry,
+        rawBody: evtA,
+        signatureHeader: `t=${ts},v1=${sigA}`,
+        nowSec: ts + 7,
+      }),
+      service.verifyAndRecordByokWebhook(pool, {
+        workspaceId: wsRetry,
+        rawBody: evtB,
+        signatureHeader: `t=${ts},v1=${sigB}`,
+        nowSec: ts + 7,
+      }),
+    ]);
+    const nonProcessedCount = [resA, resB].filter((r) => !r.alreadyProcessed).length;
+    expect(nonProcessedCount).toBe(1);
+
+    await retryApp.close();
   });
 });

@@ -70,7 +70,7 @@ export interface VerifyAndRecordByokWebhookResult {
 }
 
 export interface RecordMeasuredConversionInput {
-  workspaceId: string;
+  workspaceId?: string;
   orderId?: string;
   blueprintId?: string;
   variantId?: string;
@@ -110,7 +110,7 @@ interface ExtractedWebhookPayload {
 }
 
 function assertUuid(value: string, fieldName: string): string {
-  const trimmed = value.trim();
+  const trimmed = value.trim().toLowerCase();
   if (!UUID_RE.test(trimmed)) {
     throw new InvalidCouponOrCheckoutError(
       `Invalid UUID for ${fieldName}`,
@@ -119,6 +119,33 @@ function assertUuid(value: string, fieldName: string): string {
     );
   }
   return trimmed;
+}
+
+function normalizeAndValidateBumpIds(rawBumpIds: string[]): string[] {
+  const uniqueBumpIds: string[] = [];
+  const seenBumpIds = new Set<string>();
+  for (const rawBumpId of rawBumpIds) {
+    const bumpId = assertUuid(rawBumpId, 'selectedOrderBumpIds[]');
+    if (seenBumpIds.has(bumpId)) {
+      throw new InvalidCouponOrCheckoutError(
+        `Duplicate order bump ID "${bumpId}" is not allowed`,
+        'INVALID_ORDER_BUMP',
+        400,
+      );
+    }
+    seenBumpIds.add(bumpId);
+    uniqueBumpIds.push(bumpId);
+  }
+  return uniqueBumpIds;
+}
+
+function isDbClient(value: unknown): value is DbClient {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'query' in value &&
+    typeof (value as DbClient).query === 'function'
+  );
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -376,6 +403,10 @@ function validateAndComputeCouponDiscount(
   );
 }
 
+export interface ByokStripeCheckoutServiceOptions {
+  dbPool?: DbPool;
+}
+
 /**
  * Clean-room non-custodial BYOK Stripe Checkout service:
  * - Calculates all totals strictly in non-negative integer cents from DB rows
@@ -385,13 +416,17 @@ function validateAndComputeCouponDiscount(
  */
 export class ByokStripeCheckoutService {
   private static readonly MAX_SESSION_CACHE_ENTRIES = 10_000;
+  private static readonly CHECKOUT_SAVEPOINT_NAME = 'sp_byok_checkout_session';
   private readonly adapter: ByokStripeAdapter;
+  private readonly dbPool?: DbPool;
   private readonly sessionCache = new Map<string, CachedSessionRecord>();
 
   constructor(
     adapter: ByokStripeAdapter = new SandboxLoopbackByokStripeAdapter(),
+    options: ByokStripeCheckoutServiceOptions = {},
   ) {
     this.adapter = adapter;
+    this.dbPool = options.dbPool;
   }
 
   private cacheSession(key: string, record: CachedSessionRecord): void {
@@ -414,21 +449,7 @@ export class ByokStripeCheckoutService {
   }> {
     const nowMs = input.nowMs ?? Date.now();
     const offerId = assertUuid(input.offerId, 'offerId');
-
-    const uniqueBumpIds: string[] = [];
-    const seenBumpIds = new Set<string>();
-    for (const rawBumpId of input.selectedOrderBumpIds) {
-      const bumpId = assertUuid(rawBumpId, 'selectedOrderBumpIds[]');
-      if (seenBumpIds.has(bumpId)) {
-        throw new InvalidCouponOrCheckoutError(
-          `Duplicate order bump ID "${bumpId}" is not allowed`,
-          'INVALID_ORDER_BUMP',
-          400,
-        );
-      }
-      seenBumpIds.add(bumpId);
-      uniqueBumpIds.push(bumpId);
-    }
+    const uniqueBumpIds = normalizeAndValidateBumpIds(input.selectedOrderBumpIds);
 
     const offer = await CheckoutRepo.getOfferById(tx, offerId);
     if (!offer) {
@@ -546,10 +567,11 @@ export class ByokStripeCheckoutService {
     input: CreateCheckoutSessionInput,
   ): Promise<CreateCheckoutSessionResult> {
     if (
-      existingOrder.workspaceId !== input.workspaceId ||
-      existingOrder.blueprintId !== input.blueprintId ||
-      existingOrder.variantId !== input.variantId ||
-      existingOrder.offerId !== input.offerId
+      existingOrder.workspaceId.toLowerCase() !== input.workspaceId ||
+      existingOrder.blueprintId.toLowerCase() !== input.blueprintId ||
+      existingOrder.variantId.toLowerCase() !== input.variantId ||
+      existingOrder.offerId.toLowerCase() !== input.offerId ||
+      existingOrder.customerEmail.toLowerCase() !== input.customerEmail
     ) {
       throw new InvalidCouponOrCheckoutError(
         `Idempotency key "${input.idempotencyKey}" is already bound to a different checkout payload`,
@@ -561,12 +583,39 @@ export class ByokStripeCheckoutService {
     const cacheKey = `${input.workspaceId}:${existingOrder.idempotencyKey}`;
     const cached = this.sessionCache.get(cacheKey);
     if (cached && cached.orderId === existingOrder.id) {
+      const cachedBumpIds = [...(cached.quote.selectedOrderBumpIds ?? [])].sort();
+      const requestedBumpIds = [...input.selectedOrderBumpIds].sort();
+      const bumpsMatch =
+        cachedBumpIds.length === requestedBumpIds.length &&
+        cachedBumpIds.every((id, idx) => id === requestedBumpIds[idx]);
+      const couponMatches =
+        (cached.quote.appliedCouponCode ?? undefined) ===
+        (input.couponCode ?? undefined);
+
+      if (!bumpsMatch || !couponMatches) {
+        throw new InvalidCouponOrCheckoutError(
+          `Idempotency key "${input.idempotencyKey}" is already bound to a different checkout payload`,
+          'INVALID_CHECKOUT_INPUT',
+          409,
+        );
+      }
+
       return {
         orderId: cached.orderId,
         stripeSessionId: cached.stripeSessionId,
         checkoutUrl: cached.checkoutUrl,
         quote: cached.quote,
       };
+    }
+
+    if (!existingOrder.stripeSessionId) {
+      if (this.adapter.mode === 'LIVE') {
+        throw new InvalidCouponOrCheckoutError(
+          `Existing checkout order ${existingOrder.id} has no committed Stripe session ID in LIVE mode`,
+          'INVALID_CHECKOUT_INPUT',
+          409,
+        );
+      }
     }
 
     const stripeSessionId =
@@ -599,7 +648,7 @@ export class ByokStripeCheckoutService {
       totalCents: existingOrder.totalCents,
       offerId: existingOrder.offerId,
       selectedOrderBumpIds: [...input.selectedOrderBumpIds],
-      ...(input.couponCode ? { appliedCouponCode: input.couponCode.trim() } : {}),
+      ...(input.couponCode ? { appliedCouponCode: input.couponCode } : {}),
     };
 
     return {
@@ -618,6 +667,9 @@ export class ByokStripeCheckoutService {
     const blueprintId = assertUuid(input.blueprintId, 'blueprintId');
     const variantId = assertUuid(input.variantId, 'variantId');
     const offerId = assertUuid(input.offerId, 'offerId');
+    const selectedOrderBumpIds = normalizeAndValidateBumpIds(
+      input.selectedOrderBumpIds,
+    );
     const idempotencyKey = input.idempotencyKey.trim();
     if (!idempotencyKey) {
       throw new InvalidCouponOrCheckoutError(
@@ -636,12 +688,27 @@ export class ByokStripeCheckoutService {
       );
     }
 
+    let normalizedCouponCode: string | undefined;
+    if (input.couponCode !== undefined) {
+      const trimmedCoupon = input.couponCode.trim();
+      if (!trimmedCoupon) {
+        throw new InvalidCouponOrCheckoutError(
+          'Coupon code cannot be empty',
+          'COUPON_NOT_FOUND',
+          400,
+        );
+      }
+      normalizedCouponCode = trimmedCoupon;
+    }
+
     const normalizedInput: CreateCheckoutSessionInput = {
       ...input,
       workspaceId,
       blueprintId,
       variantId,
       offerId,
+      selectedOrderBumpIds,
+      couponCode: normalizedCouponCode,
       customerEmail,
       idempotencyKey,
     };
@@ -667,12 +734,15 @@ export class ByokStripeCheckoutService {
 
     const { offer, bumps, quote } = await this.resolveQuoteAndLineItems(tx, {
       offerId,
-      selectedOrderBumpIds: input.selectedOrderBumpIds,
-      couponCode: input.couponCode,
+      selectedOrderBumpIds,
+      couponCode: normalizedCouponCode,
       nowMs,
     });
 
-    if (offer.workspaceId !== workspaceId || offer.blueprintId !== blueprintId) {
+    if (
+      offer.workspaceId.toLowerCase() !== workspaceId ||
+      offer.blueprintId.toLowerCase() !== blueprintId
+    ) {
       throw new InvalidCouponOrCheckoutError(
         `Offer ${offerId} does not belong to blueprint ${blueprintId}`,
         'BLUEPRINT_OR_VARIANT_MISMATCH',
@@ -692,77 +762,97 @@ export class ByokStripeCheckoutService {
       );
     }
 
-    // Insert pending order first; if a concurrent transaction commits the same idempotencyKey
-    // first, ON CONFLICT returns the already-created order (with stripeSessionId populated).
-    const order = await CheckoutRepo.insertCheckoutOrder(tx, {
-      workspaceId,
-      blueprintId,
-      variantId,
-      offerId,
-      customerEmail,
-      totalCents: quote.totalCents,
-      currency: quote.currency,
-      status: 'PENDING',
-      idempotencyKey,
-      nowMs,
-    });
+    const savepointName = ByokStripeCheckoutService.CHECKOUT_SAVEPOINT_NAME;
+    await tx.query(`SAVEPOINT ${savepointName}`);
+    try {
+      // Insert pending order first; if a concurrent transaction commits the same idempotencyKey
+      // first, ON CONFLICT returns the already-created order (with stripeSessionId populated).
+      const order = await CheckoutRepo.insertCheckoutOrder(tx, {
+        workspaceId,
+        blueprintId,
+        variantId,
+        offerId,
+        customerEmail,
+        totalCents: quote.totalCents,
+        currency: quote.currency,
+        status: 'PENDING',
+        idempotencyKey,
+        nowMs,
+      });
 
-    if (order.stripeSessionId) {
-      return this.buildExistingOrderResponse(tx, order, normalizedInput);
-    }
-
-    if (quote.appliedCouponCode) {
-      const redeemed = await CheckoutRepo.incrementCouponRedemption(
-        tx,
-        quote.appliedCouponCode,
-      );
-      if (!redeemed) {
-        throw new InvalidCouponOrCheckoutError(
-          `Coupon "${quote.appliedCouponCode}" has exhausted max redemptions`,
-          'COUPON_REDEMPTION_EXHAUSTED',
-          400,
+      if (order.stripeSessionId) {
+        const existingResponse = await this.buildExistingOrderResponse(
+          tx,
+          order,
+          normalizedInput,
         );
+        await tx.query(`RELEASE SAVEPOINT ${savepointName}`);
+        return existingResponse;
       }
+
+      if (quote.appliedCouponCode) {
+        const redeemed = await CheckoutRepo.incrementCouponRedemption(
+          tx,
+          quote.appliedCouponCode,
+        );
+        if (!redeemed) {
+          throw new InvalidCouponOrCheckoutError(
+            `Coupon "${quote.appliedCouponCode}" has exhausted max redemptions`,
+            'COUPON_REDEMPTION_EXHAUSTED',
+            400,
+          );
+        }
+      }
+
+      const session = await this.adapter.createCheckoutSession({
+        workspaceId,
+        orderId: order.id,
+        blueprintId,
+        variantId,
+        offerId,
+        offerTitle: offer.title,
+        selectedOrderBumps: bumps.map((b) => ({
+          id: b.id,
+          title: b.title,
+          priceCents: b.priceCents,
+        })),
+        customerEmail,
+        quote,
+        idempotencyKey,
+        encryptedSecretKey: byokConfig?.encryptedSecretKey ?? 'enc:sk_test_sandbox',
+        successUrl: input.successUrl,
+        cancelUrl: input.cancelUrl,
+      });
+
+      await tx.query(
+        `
+          UPDATE checkout_orders
+          SET stripe_session_id = $2, updated_at_ms = $3
+          WHERE id = $1::uuid
+        `,
+        [order.id, session.stripeSessionId, nowMs],
+      );
+
+      await tx.query(`RELEASE SAVEPOINT ${savepointName}`);
+
+      const result: CreateCheckoutSessionResult = {
+        orderId: order.id,
+        stripeSessionId: session.stripeSessionId,
+        checkoutUrl: session.checkoutUrl,
+        quote,
+      };
+
+      this.cacheSession(`${workspaceId}:${idempotencyKey}`, result);
+      return result;
+    } catch (err) {
+      try {
+        await tx.query(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+        await tx.query(`RELEASE SAVEPOINT ${savepointName}`);
+      } catch {
+        // Ignore rollback errors if outer transaction is already aborted.
+      }
+      throw err;
     }
-
-    const session = await this.adapter.createCheckoutSession({
-      workspaceId,
-      orderId: order.id,
-      blueprintId,
-      variantId,
-      offerId,
-      offerTitle: offer.title,
-      selectedOrderBumps: bumps.map((b) => ({
-        id: b.id,
-        title: b.title,
-        priceCents: b.priceCents,
-      })),
-      customerEmail,
-      quote,
-      idempotencyKey,
-      encryptedSecretKey: byokConfig?.encryptedSecretKey ?? 'enc:sk_test_sandbox',
-      successUrl: input.successUrl,
-      cancelUrl: input.cancelUrl,
-    });
-
-    await tx.query(
-      `
-        UPDATE checkout_orders
-        SET stripe_session_id = $2, updated_at_ms = $3
-        WHERE id = $1::uuid
-      `,
-      [order.id, session.stripeSessionId, nowMs],
-    );
-
-    const result: CreateCheckoutSessionResult = {
-      orderId: order.id,
-      stripeSessionId: session.stripeSessionId,
-      checkoutUrl: session.checkoutUrl,
-      quote,
-    };
-
-    this.cacheSession(`${workspaceId}:${idempotencyKey}`, result);
-    return result;
   }
 
   async verifyAndRecordByokWebhook(
@@ -869,7 +959,7 @@ export class ByokStripeCheckoutService {
         receivedAtMs: nowSec * 1000,
       });
 
-      if (!evtRecord.inserted || order.status === 'PAID') {
+      if (!evtRecord.inserted) {
         return {
           orderId: order.id,
           paidTotalCents: order.totalCents,
@@ -879,16 +969,26 @@ export class ByokStripeCheckoutService {
         };
       }
 
-      await CheckoutRepo.markCheckoutOrderPaid(tx, {
-        orderId: order.id,
-        stripeSessionId: payload.stripeSessionId,
-        nowMs: nowSec * 1000,
-      });
+      const transitionRes = await tx.query<{ id: string }>(
+        `
+          UPDATE checkout_orders
+          SET
+            status = 'PAID',
+            stripe_session_id = COALESCE($2, stripe_session_id),
+            updated_at_ms = $3
+          WHERE id = $1::uuid
+            AND status = 'PENDING'
+          RETURNING id
+        `,
+        [order.id, payload.stripeSessionId ?? null, nowSec * 1000],
+      );
+      const transitionedToPaid =
+        (transitionRes.rowCount ?? transitionRes.rows.length) > 0;
 
       return {
         orderId: order.id,
         paidTotalCents: order.totalCents,
-        alreadyProcessed: false,
+        alreadyProcessed: !transitionedToPaid,
         eventId: payload.eventId,
         eventType: payload.eventType,
       };
@@ -897,34 +997,75 @@ export class ByokStripeCheckoutService {
 
   /**
    * Optional conversion telemetry seam consumed by Plan 5 `BmlCampaignOrchestrator`.
+   * Supports both 1-arg `(input)` and 2-arg `(tx, input)` call signatures.
    */
+  async recordMeasuredConversion(
+    input: RecordMeasuredConversionInput,
+  ): Promise<RecordMeasuredConversionResult>;
   async recordMeasuredConversion(
     tx: DbClient,
     input: RecordMeasuredConversionInput,
+  ): Promise<RecordMeasuredConversionResult>;
+  async recordMeasuredConversion(
+    txOrInput: DbClient | RecordMeasuredConversionInput,
+    maybeInput?: RecordMeasuredConversionInput,
   ): Promise<RecordMeasuredConversionResult> {
+    const tx = isDbClient(txOrInput) ? txOrInput : undefined;
+    const input = isDbClient(txOrInput) ? maybeInput : txOrInput;
+    if (!input) {
+      throw new InvalidCouponOrCheckoutError(
+        'recordMeasuredConversion input is required',
+        'INVALID_CHECKOUT_INPUT',
+        400,
+      );
+    }
+
     const nowMs = input.nowMs ?? Date.now();
     if (input.orderId) {
       const orderId = assertUuid(input.orderId, 'orderId');
-      const order = await CheckoutRepo.getCheckoutOrderById(tx, orderId);
-      if (!order) {
+      const resolveWithClient = async (
+        client: DbClient,
+      ): Promise<RecordMeasuredConversionResult> => {
+        const order = await CheckoutRepo.getCheckoutOrderById(client, orderId);
+        if (!order) {
+          throw new InvalidCouponOrCheckoutError(
+            `Checkout order ${orderId} not found`,
+            'CHECKOUT_ORDER_NOT_FOUND',
+            404,
+          );
+        }
+        if (order.status === 'PENDING') {
+          await client.query(
+            `
+              UPDATE checkout_orders
+              SET status = 'PAID', updated_at_ms = $2
+              WHERE id = $1::uuid AND status = 'PENDING'
+            `,
+            [order.id, nowMs],
+          );
+        }
+        return {
+          orderId: order.id,
+          revenueCents: order.totalCents,
+          currency: order.currency,
+          recordedAtMs: nowMs,
+        };
+      };
+
+      if (tx) {
+        return resolveWithClient(tx);
+      }
+      if (this.dbPool && input.workspaceId) {
+        const workspaceId = assertUuid(input.workspaceId, 'workspaceId');
+        return withTenantContext(this.dbPool, { workspaceId }, resolveWithClient);
+      }
+      if (input.revenueCents === undefined) {
         throw new InvalidCouponOrCheckoutError(
-          `Checkout order ${orderId} not found`,
-          'CHECKOUT_ORDER_NOT_FOUND',
-          404,
+          'Database client (tx) or revenueCents is required when recording conversion for an orderId',
+          'INVALID_CHECKOUT_INPUT',
+          400,
         );
       }
-      if (order.status === 'PENDING') {
-        await CheckoutRepo.markCheckoutOrderPaid(tx, {
-          orderId: order.id,
-          nowMs,
-        });
-      }
-      return {
-        orderId: order.id,
-        revenueCents: order.totalCents,
-        currency: order.currency,
-        recordedAtMs: nowMs,
-      };
     }
 
     const revenueCents = input.revenueCents ?? 0;
@@ -937,6 +1078,7 @@ export class ByokStripeCheckoutService {
     }
 
     return {
+      ...(input.orderId ? { orderId: assertUuid(input.orderId, 'orderId') } : {}),
       revenueCents,
       currency: (input.currency ?? 'USD').trim().toUpperCase(),
       recordedAtMs: nowMs,

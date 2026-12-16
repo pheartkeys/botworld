@@ -183,6 +183,7 @@ export async function registerByokCheckoutRoutes(
   const ensureDbMigrated = deps.ensureDbMigrated ?? (async () => {});
   const nowMs = deps.nowMs ?? deps.authConfig.nowMs ?? Date.now;
   const nowSec = deps.nowSec ?? (() => Math.floor(nowMs() / 1000));
+  const pendingOrderPaidRetryIds = new Set<string>();
 
   app.get('/api/checkout/config', async (request, reply) => {
     const principal = await requireCheckoutWorkspaceSession(
@@ -239,15 +240,14 @@ export async function registerByokCheckoutRoutes(
     }
 
     await ensureDbMigrated();
-    const encryptionKey =
-      deps.byokEncryptionKey ?? process.env.BOTWORLD_BYOK_ENCRYPTION_KEY;
-    const rawSecret = parsed.data.encryptedSecretKey;
-    const storedSecretKey =
-      !rawSecret.startsWith('enc:') && encryptionKey
-        ? encryptByokSecretKey(rawSecret, encryptionKey)
-        : rawSecret;
-
     try {
+      const encryptionKey =
+        deps.byokEncryptionKey ?? process.env.BOTWORLD_BYOK_ENCRYPTION_KEY;
+      const rawSecret = parsed.data.encryptedSecretKey;
+      const storedSecretKey = rawSecret.startsWith('enc:')
+        ? rawSecret
+        : encryptByokSecretKey(rawSecret, encryptionKey ?? '');
+
       const stored = await withTenantContext(
         deps.dbPool,
         { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
@@ -532,12 +532,18 @@ export async function registerByokCheckoutRoutes(
             },
           );
 
-          if (!result.alreadyProcessed && deps.onOrderPaid) {
+          if (
+            deps.onOrderPaid &&
+            (!result.alreadyProcessed ||
+              pendingOrderPaidRetryIds.has(result.orderId))
+          ) {
+            pendingOrderPaidRetryIds.add(result.orderId);
             await deps.onOrderPaid({
               workspaceId: request.params.workspaceId,
               orderId: result.orderId,
               paidTotalCents: result.paidTotalCents,
             });
+            pendingOrderPaidRetryIds.delete(result.orderId);
           }
 
           return reply.code(200).send({ ok: true, ...result });
