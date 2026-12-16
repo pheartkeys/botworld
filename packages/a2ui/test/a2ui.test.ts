@@ -6,6 +6,7 @@ import {
   MAX_INLINE_PROSE_CHARS,
   buildDeliverablePassportSurface,
   compileAgentOutputToA2ui,
+  containsUnsafeMarkup,
   validateA2uiEnvelope,
 } from '../src/index.js';
 
@@ -417,5 +418,59 @@ describe('A2UI v1.0 Wire Envelope & Zero-Wall-of-Text Compiler', () => {
         ],
       }),
     ).toThrow();
+  });
+
+  it('re-sanitizes post-assembly line/bullet joins and autoOverflowTranscript before envelope validation', () => {
+    const postAssemblyInputs = [
+      'Headline.\n- <\n- b>',
+      'Headline.\n- onclick\n- =1',
+      'Headline.\n- javascript\n- :alert(1)',
+    ];
+
+    for (const rawText of postAssemblyInputs) {
+      const stream = compileAgentOutputToA2ui({
+        surfaceId: 'surf-post-assembly',
+        rawText,
+      });
+      expect(stream.map((e) => e.type)).toEqual([
+        'surfaceUpdate',
+        'dataModelUpdate',
+        'beginRendering',
+      ]);
+      const serialized = JSON.stringify(stream);
+      expect(serialized).not.toContain('< b>');
+      expect(serialized).not.toContain('onclick =1');
+      expect(serialized).not.toContain('javascript :');
+    }
+
+    const overflowCardStream = compileAgentOutputToA2ui({
+      surfaceId: 'surf-overflow-uri',
+      cardPayload: {
+        component: 'BriefingCard',
+        props: {
+          headline: 'javascript',
+          bullets: ['x'.repeat(280)],
+        },
+      },
+    });
+    expect(JSON.stringify(overflowCardStream)).not.toContain('javascript:');
+  });
+
+  it('evaluates unclosed tag and markdown link inputs (200 repeats) in linear O(N) time (< 25ms)', () => {
+    const adversarialInputs = [
+      '<a ' + '"x"'.repeat(200),
+      '</a ' + '"x"'.repeat(200),
+      '< a' + '=1'.repeat(200),
+      '[a](' + 'a'.repeat(200),
+      '<a '.repeat(200) + '">',
+    ];
+
+    const start = performance.now();
+    for (const sample of adversarialInputs) {
+      containsUnsafeMarkup(sample);
+      compileAgentOutputToA2ui({ surfaceId: 'surf-perf', rawText: sample });
+    }
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(25);
   });
 });

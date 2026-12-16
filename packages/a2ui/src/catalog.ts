@@ -58,30 +58,488 @@ export const A2uiComponentNameSchema = z.enum(BOTWORLD_OPS_CATALOG_V2);
 export type A2uiComponentName = z.infer<typeof A2uiComponentNameSchema>;
 export type BotWorldCardComponentName = (typeof BOTWORLD_CARD_COMPONENTS)[number];
 
-export const HTML_COMMENT_PATTERN = /<!--[\s\S]*?(?:-->|$)/;
+const DANGEROUS_BLOCK_TAGS = new Set([
+  'script',
+  'style',
+  'iframe',
+  'object',
+  'embed',
+  'svg',
+  'math',
+  'applet',
+  'template',
+  'noscript',
+]);
+
+const UNCLOSED_DANGEROUS_TAGS_UNSPACED = new Set([
+  ...DANGEROUS_BLOCK_TAGS,
+  'details',
+  'dialog',
+  'img',
+  'video',
+  'audio',
+  'body',
+  'form',
+  'input',
+  'link',
+  'meta',
+  'base',
+]);
+
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code: number): boolean {
+  return (
+    isAsciiAlpha(code) ||
+    (code >= 48 && code <= 57) || // 0-9
+    code === 45 || // -
+    code === 58 // :
+  );
+}
+
+function isAttrNameChar(code: number): boolean {
+  return isTagNameChar(code) || code === 95; // _
+}
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function skipWhitespace(text: string, fromIdx: number): number {
+  let idx = fromIdx;
+  while (idx < text.length && isAsciiWhitespace(text.charCodeAt(idx))) {
+    idx++;
+  }
+  return idx;
+}
+
+function readTagNameEnd(text: string, startIdx: number): number {
+  if (startIdx >= text.length || !isAsciiAlpha(text.charCodeAt(startIdx))) {
+    return startIdx;
+  }
+  let idx = startIdx + 1;
+  while (idx < text.length && isTagNameChar(text.charCodeAt(idx))) {
+    idx++;
+  }
+  return idx;
+}
+
+interface LinearHtmlScanState {
+  lastGtIdx: number;
+  noDoubleQuoteFrom: number;
+  noSingleQuoteFrom: number;
+  failedUnquotedFrom: Uint8Array | null;
+  missingClosingBlockTag: Set<string>;
+}
+
+function createLinearHtmlScanState(text: string): LinearHtmlScanState {
+  return {
+    lastGtIdx: text.lastIndexOf('>'),
+    noDoubleQuoteFrom: text.length,
+    noSingleQuoteFrom: text.length,
+    failedUnquotedFrom: null,
+    missingClosingBlockTag: new Set<string>(),
+  };
+}
 
 /**
- * Matches any HTML/XML opening or self-closing tag (`<tag>`, `<tag ...>`, `<tag/attr=...>`,
- * `<tag title='a<b'>`, `<tag/>`) where the tag name is followed by whitespace, `/`, or `>`,
- * while keeping math inequalities like `"CPA < $61"` and `"latency < 16ms"` valid.
+ * Finds the closing `>` of an HTML tag starting at `fromIdx` in guaranteed `O(N)`
+ * amortized time across the entire string while respecting `"..."` and `'...'` attribute quotes
+ * (so `<p title='a<b' data-x="c>d">` resolves to the outer `>`, and unmatched quotes fall back cleanly).
  */
-export const HTML_OPEN_OR_VOID_TAG_PATTERN =
-  /<[a-zA-Z][a-zA-Z0-9:-]*(?:[\s/]+(?:"[^"]*"|'[^']*'|[^>])*)?\s*\/?>/;
+function findTagCloseGtLinear(
+  text: string,
+  fromIdx: number,
+  state: LinearHtmlScanState,
+): number {
+  if (fromIdx > state.lastGtIdx) {
+    return -1;
+  }
+  if (state.failedUnquotedFrom !== null && state.failedUnquotedFrom[fromIdx] === 1) {
+    return -1;
+  }
+
+  const visitedUnquoted: number[] = [];
+  for (let j = fromIdx; j <= state.lastGtIdx; j++) {
+    if (state.failedUnquotedFrom !== null && state.failedUnquotedFrom[j] === 1) {
+      break;
+    }
+    visitedUnquoted.push(j);
+    const code = text.charCodeAt(j);
+    if (code === 62) {
+      // '>'
+      return j;
+    }
+    if (code === 34 && j < state.noDoubleQuoteFrom) {
+      // '"'
+      const close = text.indexOf('"', j + 1);
+      if (close !== -1) {
+        j = close;
+      } else {
+        state.noDoubleQuoteFrom = j;
+      }
+    } else if (code === 39 && j < state.noSingleQuoteFrom) {
+      // "'"
+      const close = text.indexOf("'", j + 1);
+      if (close !== -1) {
+        j = close;
+      } else {
+        state.noSingleQuoteFrom = j;
+      }
+    }
+  }
+
+  if (state.failedUnquotedFrom === null) {
+    state.failedUnquotedFrom = new Uint8Array(text.length);
+  }
+  for (const pos of visitedUnquoted) {
+    state.failedUnquotedFrom[pos] = 1;
+  }
+  return -1;
+}
+
+function findMatchingClosingBlockTagEnd(
+  text: string,
+  fromIdx: number,
+  lowerTagName: string,
+  state: LinearHtmlScanState,
+): number {
+  if (state.missingClosingBlockTag.has(lowerTagName)) {
+    return -1;
+  }
+  let searchPos = fromIdx;
+  while (searchPos < text.length) {
+    const lt = text.indexOf('<', searchPos);
+    if (lt === -1) {
+      break;
+    }
+    const p = skipWhitespace(text, lt + 1);
+    if (p < text.length && text.charCodeAt(p) === 47) {
+      // '/'
+      const ns = skipWhitespace(text, p + 1);
+      const ne = readTagNameEnd(text, ns);
+      if (
+        ne - ns === lowerTagName.length &&
+        text.slice(ns, ne).toLowerCase() === lowerTagName
+      ) {
+        const closeGt = findTagCloseGtLinear(text, ne, state);
+        if (closeGt !== -1) {
+          return closeGt + 1;
+        }
+      }
+    }
+    searchPos = lt + 1;
+  }
+  state.missingClosingBlockTag.add(lowerTagName);
+  return -1;
+}
 
 /**
- * Matches malformed opening tags with leading whitespace after `<` (e.g. `< b>`, `< script>`,
- * `< img src=x>`) without matching prose comparisons like `"a < maxVal and b > minVal"`.
+ * Linearly checks whether `< tagName ...>` (with leading whitespace after `<`) is a
+ * malformed HTML tag (such as `< b>`, `< script>`, `< img src=x>`, `< details/open/onbeforetoggle=1>`)
+ * rather than prose comparison (`"latency < maxVal and throughput > minVal"`).
  */
-export const HTML_SPACED_OPEN_TAG_PATTERN =
-  /<\s+[a-zA-Z][a-zA-Z0-9:-]*(?:\s*\/?>|(?:[\s/]+[a-zA-Z0-9_:-]+)*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*))+[\s/]*>)/;
+function matchSpacedOpenTagEndLinear(
+  text: string,
+  afterNameIdx: number,
+  state: LinearHtmlScanState,
+): number {
+  if (afterNameIdx > state.lastGtIdx) {
+    return -1;
+  }
+  let k = skipWhitespace(text, afterNameIdx);
+  if (k >= text.length) {
+    return -1;
+  }
 
-/** Matches closing HTML/XML tags including spaced variants (`</b>`, `< /b>`, `</ b>`). */
-export const HTML_CLOSING_TAG_PATTERN =
-  /<\s*\/\s*[a-zA-Z][a-zA-Z0-9:-]*(?:[\s/]+(?:"[^"]*"|'[^']*'|[^>])*)?\s*>/;
+  // `< b>` or `< br/>`
+  if (text.charCodeAt(k) === 62) {
+    return k + 1;
+  }
+  if (text.charCodeAt(k) === 47 && k + 1 < text.length && text.charCodeAt(k + 1) === 62) {
+    return k + 2;
+  }
 
-/** Matches unclosed dangerous HTML tags at end-of-input (`<script`, `<svg/onload=1`). */
-export const UNCLOSED_DANGEROUS_TAG_PATTERN =
-  /<\s*\/?\s*(?:script|style|iframe|object|embed|svg|math|applet|template|noscript|details|dialog|img|video|audio|body|form|input|link|meta|base)\b(?:"[^"]*"|'[^']*'|[^>])*$/i;
+  let sawAssignment = false;
+  let kPos = afterNameIdx;
+
+  while (kPos <= state.lastGtIdx) {
+    while (
+      kPos < text.length &&
+      (isAsciiWhitespace(text.charCodeAt(kPos)) || text.charCodeAt(kPos) === 47)
+    ) {
+      if (
+        text.charCodeAt(kPos) === 47 &&
+        kPos + 1 < text.length &&
+        text.charCodeAt(kPos + 1) === 62
+      ) {
+        return sawAssignment ? kPos + 2 : -1;
+      }
+      kPos++;
+    }
+    if (kPos >= text.length) {
+      return -1;
+    }
+
+    const code = text.charCodeAt(kPos);
+    if (code === 62) {
+      return sawAssignment ? kPos + 1 : -1;
+    }
+
+    if (code === 61) {
+      // '=' directly after tag/attr
+      sawAssignment = true;
+      kPos = consumeAttrValueLinear(text, kPos + 1, state);
+      continue;
+    }
+
+    if (isAttrNameChar(code)) {
+      while (kPos < text.length && isAttrNameChar(text.charCodeAt(kPos))) {
+        kPos++;
+      }
+      kPos = skipWhitespace(text, kPos);
+      if (kPos < text.length && text.charCodeAt(kPos) === 61) {
+        sawAssignment = true;
+        kPos = consumeAttrValueLinear(text, kPos + 1, state);
+        continue;
+      }
+      if (kPos < text.length && text.charCodeAt(kPos) === 47) {
+        // Slash-delimited boolean attribute e.g. `< details/open/onbeforetoggle=1>`
+        continue;
+      }
+      // Bare word followed by space/other token (e.g. `maxVal and` in `a < maxVal and b > c`)
+      return -1;
+    }
+
+    return -1;
+  }
+
+  return -1;
+}
+
+function consumeAttrValueLinear(
+  text: string,
+  afterEqIdx: number,
+  state: LinearHtmlScanState,
+): number {
+  let k = skipWhitespace(text, afterEqIdx);
+  if (k >= text.length) {
+    return k;
+  }
+  const ch = text.charCodeAt(k);
+  if (ch === 34 && k < state.noDoubleQuoteFrom) {
+    const close = text.indexOf('"', k + 1);
+    if (close !== -1) {
+      return close + 1;
+    }
+    state.noDoubleQuoteFrom = k;
+  } else if (ch === 39 && k < state.noSingleQuoteFrom) {
+    const close = text.indexOf("'", k + 1);
+    if (close !== -1) {
+      return close + 1;
+    }
+    state.noSingleQuoteFrom = k;
+  }
+  while (
+    k < text.length &&
+    !isAsciiWhitespace(text.charCodeAt(k)) &&
+    text.charCodeAt(k) !== 62
+  ) {
+    k++;
+  }
+  return k;
+}
+
+function matchHtmlMarkupAt(
+  text: string,
+  ltIdx: number,
+  includePairedBlocks: boolean,
+  state: LinearHtmlScanState,
+): number {
+  // 1. HTML comment `<!-- ... -->` (or unclosed `<!-- ...`)
+  if (text.startsWith('<!--', ltIdx)) {
+    const closeComment = text.indexOf('-->', ltIdx + 4);
+    return closeComment === -1 ? text.length : closeComment + 3;
+  }
+
+  const afterLt = ltIdx + 1;
+  if (afterLt >= text.length) {
+    return -1;
+  }
+
+  // 2. Standard opening / void tag with NO leading whitespace (`<tag...>`, `<tag/attr=...>`)
+  if (isAsciiAlpha(text.charCodeAt(afterLt))) {
+    const nameEnd = readTagNameEnd(text, afterLt);
+    const lowerName = text.slice(afterLt, nameEnd).toLowerCase();
+
+    if (nameEnd === text.length) {
+      return UNCLOSED_DANGEROUS_TAGS_UNSPACED.has(lowerName) ? text.length : -1;
+    }
+
+    const boundaryCode = text.charCodeAt(nameEnd);
+    const validBoundary =
+      boundaryCode === 62 || // '>'
+      boundaryCode === 47 || // '/'
+      isAsciiWhitespace(boundaryCode);
+    if (!validBoundary) {
+      return -1;
+    }
+
+    const gtIdx =
+      boundaryCode === 62 ? nameEnd : findTagCloseGtLinear(text, nameEnd, state);
+
+    if (gtIdx === -1) {
+      return UNCLOSED_DANGEROUS_TAGS_UNSPACED.has(lowerName) ? text.length : -1;
+    }
+
+    if (includePairedBlocks && DANGEROUS_BLOCK_TAGS.has(lowerName)) {
+      const selfClosed = text.charCodeAt(gtIdx - 1) === 47;
+      if (!selfClosed) {
+        const blockEnd = findMatchingClosingBlockTagEnd(
+          text,
+          gtIdx + 1,
+          lowerName,
+          state,
+        );
+        if (blockEnd !== -1) {
+          return blockEnd;
+        }
+      }
+    }
+
+    return gtIdx + 1;
+  }
+
+  const p = skipWhitespace(text, afterLt);
+  if (p >= text.length) {
+    return -1;
+  }
+
+  // 3. Closing HTML tag (`</tag...>`, `< /tag...>`, `</ tag...>`)
+  if (text.charCodeAt(p) === 47) {
+    const nameStart = skipWhitespace(text, p + 1);
+    const nameEnd = readTagNameEnd(text, nameStart);
+    if (nameEnd === nameStart) {
+      return -1;
+    }
+    const lowerName = text.slice(nameStart, nameEnd).toLowerCase();
+    if (nameEnd === text.length) {
+      return DANGEROUS_BLOCK_TAGS.has(lowerName) ? text.length : -1;
+    }
+    const boundaryCode = text.charCodeAt(nameEnd);
+    if (
+      boundaryCode !== 62 &&
+      boundaryCode !== 47 &&
+      !isAsciiWhitespace(boundaryCode)
+    ) {
+      return -1;
+    }
+    const gtIdx =
+      boundaryCode === 62 ? nameEnd : findTagCloseGtLinear(text, nameEnd, state);
+    if (gtIdx === -1) {
+      return DANGEROUS_BLOCK_TAGS.has(lowerName) ? text.length : -1;
+    }
+    return gtIdx + 1;
+  }
+
+  // 4. Spaced opening tag (`< b>`, `< script>`, `< img src=x>`)
+  if (p > afterLt && isAsciiAlpha(text.charCodeAt(p))) {
+    const nameEnd = readTagNameEnd(text, p);
+    const lowerName = text.slice(p, nameEnd).toLowerCase();
+    const spacedEnd = matchSpacedOpenTagEndLinear(text, nameEnd, state);
+    if (spacedEnd !== -1) {
+      if (includePairedBlocks && DANGEROUS_BLOCK_TAGS.has(lowerName)) {
+        const blockEnd = findMatchingClosingBlockTagEnd(
+          text,
+          spacedEnd,
+          lowerName,
+          state,
+        );
+        if (blockEnd !== -1) {
+          return blockEnd;
+        }
+      }
+      return spacedEnd;
+    }
+    if (
+      DANGEROUS_BLOCK_TAGS.has(lowerName) &&
+      (nameEnd === text.length ||
+        isAsciiWhitespace(text.charCodeAt(nameEnd)) ||
+        text.charCodeAt(nameEnd) === 47)
+    ) {
+      return text.length;
+    }
+  }
+
+  return -1;
+}
+
+/**
+ * Returns true if `text` contains any HTML comment, opening/closing/spaced tag,
+ * or unclosed dangerous tag in guaranteed linear `O(N)` time.
+ * Preserves math inequalities such as `"CPA < $61"` and `"latency < 16ms"`.
+ */
+export function hasHtmlMarkupLinear(text: string): boolean {
+  if (!text.includes('<')) {
+    return false;
+  }
+  const state = createLinearHtmlScanState(text);
+  let searchPos = 0;
+  while (searchPos < text.length) {
+    const ltIdx = text.indexOf('<', searchPos);
+    if (ltIdx === -1) {
+      return false;
+    }
+    const matchEnd = matchHtmlMarkupAt(text, ltIdx, false, state);
+    if (matchEnd !== -1) {
+      return true;
+    }
+    searchPos = ltIdx + 1;
+  }
+  return false;
+}
+
+/**
+ * Strips all HTML comments, paired dangerous blocks (`<script>...</script>`, etc.),
+ * opening/closing/spaced HTML tags, and unclosed dangerous tags in a single `O(N)` pass.
+ */
+export function stripHtmlMarkupLinearOnce(text: string): string {
+  if (!text.includes('<')) {
+    return text;
+  }
+  const state = createLinearHtmlScanState(text);
+  const parts: string[] = [];
+  let emitStart = 0;
+  let searchPos = 0;
+
+  while (searchPos < text.length) {
+    const ltIdx = text.indexOf('<', searchPos);
+    if (ltIdx === -1) {
+      break;
+    }
+    const matchEnd = matchHtmlMarkupAt(text, ltIdx, true, state);
+    if (matchEnd !== -1) {
+      if (ltIdx > emitStart) {
+        parts.push(text.slice(emitStart, ltIdx));
+      }
+      parts.push(' ');
+      emitStart = matchEnd;
+      searchPos = matchEnd;
+    } else {
+      searchPos = ltIdx + 1;
+    }
+  }
+
+  if (emitStart === 0) {
+    return text;
+  }
+  if (emitStart < text.length) {
+    parts.push(text.slice(emitStart));
+  }
+  return parts.join('');
+}
 
 /** Matches any inline DOM `on*=` event attribute (`onerror=`, `onbeforetoggle=`, `onclick=`). */
 export const INLINE_DOM_HANDLER_PATTERN = /\bon[a-z]{2,}\s*=/i;
@@ -95,15 +553,11 @@ export const DANGEROUS_URI_SCHEME_PATTERN =
 
 /**
  * Returns true if a string contains HTML markup, script blocks, inline DOM event handlers,
- * or executable URI schemes. Preserves plain math inequalities such as `"CPA < $61"`.
+ * or executable URI schemes in linear `O(N)` time. Preserves plain math inequalities (`"CPA < $61"`).
  */
 export function containsUnsafeMarkup(text: string): boolean {
   return (
-    HTML_COMMENT_PATTERN.test(text) ||
-    HTML_OPEN_OR_VOID_TAG_PATTERN.test(text) ||
-    HTML_SPACED_OPEN_TAG_PATTERN.test(text) ||
-    HTML_CLOSING_TAG_PATTERN.test(text) ||
-    UNCLOSED_DANGEROUS_TAG_PATTERN.test(text) ||
+    hasHtmlMarkupLinear(text) ||
     INLINE_DOM_HANDLER_PATTERN.test(text) ||
     DANGEROUS_URI_SCHEME_PATTERN.test(text)
   );

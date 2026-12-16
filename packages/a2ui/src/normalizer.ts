@@ -10,13 +10,9 @@ import {
   A2UI_PROTOCOL_VERSION,
   BOTWORLD_OPS_CATALOG_ID,
   BotWorldCardPayloadSchema,
-  HTML_CLOSING_TAG_PATTERN,
-  HTML_COMMENT_PATTERN,
-  HTML_OPEN_OR_VOID_TAG_PATTERN,
-  HTML_SPACED_OPEN_TAG_PATTERN,
   MAX_INLINE_PROSE_CHARS,
-  UNCLOSED_DANGEROUS_TAG_PATTERN,
   containsUnsafeMarkup,
+  stripHtmlMarkupLinearOnce,
   type A2uiCardAction,
   type BotWorldCardPayload,
   type BriefingCardProps,
@@ -30,36 +26,14 @@ export const DEFAULT_BOTTLENECK_WAIT_THRESHOLD_MS = 10 * 60_000;
 
 const MAX_SANITIZER_PASSES = 32;
 
-const GLOBAL_COMMENT_REGEX = new RegExp(HTML_COMMENT_PATTERN.source, 'g');
-const GLOBAL_PAIRED_DANGEROUS_BLOCK_REGEX =
-  /<\s*(script|style|iframe|object|embed|svg|math|applet|template|noscript)\b(?:"[^"]*"|'[^']*'|[^>])*?>[\s\S]*?<\s*\/\s*\1\s*>/gi;
-const GLOBAL_OPEN_OR_VOID_TAG_REGEX = new RegExp(
-  HTML_OPEN_OR_VOID_TAG_PATTERN.source,
-  'g',
-);
-const GLOBAL_SPACED_OPEN_TAG_REGEX = new RegExp(
-  HTML_SPACED_OPEN_TAG_PATTERN.source,
-  'g',
-);
-const GLOBAL_CLOSING_TAG_REGEX = new RegExp(HTML_CLOSING_TAG_PATTERN.source, 'g');
-const GLOBAL_UNCLOSED_DANGEROUS_TAG_REGEX = new RegExp(
-  UNCLOSED_DANGEROUS_TAG_PATTERN.source,
-  'gi',
-);
 const GLOBAL_INLINE_HANDLER_REGEX =
-  /\bon[a-z]{2,}\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)/gi;
+  /\bon[a-z]{2,}\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"']*)/gi;
 const GLOBAL_JS_VBS_URI_REGEX = /\b(?:javascript|vbscript)\s*:/gi;
 const GLOBAL_DANGEROUS_DATA_URI_REGEX =
   /\bdata\s*:\s*(?:text\/html|image\/svg\+xml|application\/xhtml\+xml|text\/xml|application\/xml|text\/javascript|application\/javascript)[^\s"'>)]*/gi;
 
 function sanitizeHtmlAndXssOnce(input: string): string {
-  return input
-    .replace(GLOBAL_COMMENT_REGEX, ' ')
-    .replace(GLOBAL_PAIRED_DANGEROUS_BLOCK_REGEX, ' ')
-    .replace(GLOBAL_UNCLOSED_DANGEROUS_TAG_REGEX, ' ')
-    .replace(GLOBAL_OPEN_OR_VOID_TAG_REGEX, ' ')
-    .replace(GLOBAL_SPACED_OPEN_TAG_REGEX, ' ')
-    .replace(GLOBAL_CLOSING_TAG_REGEX, ' ')
+  return stripHtmlMarkupLinearOnce(input)
     .replace(GLOBAL_INLINE_HANDLER_REGEX, ' ')
     .replace(GLOBAL_JS_VBS_URI_REGEX, '')
     .replace(GLOBAL_DANGEROUS_DATA_URI_REGEX, '')
@@ -73,7 +47,7 @@ function sanitizeHtmlAndXssOnce(input: string): string {
  * HTML comments, HTML tags (including slash-delimited attributes, spaced `< b>`, and
  * `<` inside quoted attributes), inline DOM `on*=` attributes (including valueless/trailing),
  * and dangerous URI schemes (`javascript:`, `vbscript:`, `data:text/html`, `data:image/svg+xml`,
- * `data:application/xhtml+xml`) in a fixed-point loop until stable.
+ * `data:application/xhtml+xml`) in a linear-time fixed-point loop until stable.
  * Preserves plain inequalities such as `"CPA < $61"`.
  */
 export function sanitizeUntrustedText(raw: string): string {
@@ -92,20 +66,239 @@ export function sanitizeUntrustedText(raw: string): string {
 }
 
 /**
- * Strips raw Markdown formatting tokens so primary card bullets and headlines
- * render as crisp structured text instead of unparsed Markdown walls.
+ * Linear `O(N)` stripper for Markdown links `[label](url)` and images `![alt](url)`.
+ * Supports single/nested balanced parentheses inside URLs (e.g. `[Click](javascript:alert(1))`)
+ * while never backtracking on unclosed inputs like `'[a](' + 'a'.repeat(200)`.
+ */
+function stripMarkdownLinksLinear(text: string): string {
+  if (!text.includes('[')) {
+    return text;
+  }
+  const parts: string[] = [];
+  let i = 0;
+
+  while (i < text.length) {
+    const isImage =
+      text.charCodeAt(i) === 33 && // '!'
+      i + 1 < text.length &&
+      text.charCodeAt(i + 1) === 91; // '['
+    const openBracket = isImage ? i + 1 : text.charCodeAt(i) === 91 ? i : -1;
+
+    if (openBracket === -1) {
+      const nextBracket = text.indexOf('[', i);
+      if (nextBracket === -1) {
+        parts.push(text.slice(i));
+        break;
+      }
+      const stop =
+        nextBracket > i && text.charCodeAt(nextBracket - 1) === 33
+          ? nextBracket - 1
+          : nextBracket;
+      if (stop > i) {
+        parts.push(text.slice(i, stop));
+        i = stop;
+        continue;
+      }
+    }
+
+    // Scan forward for closing `]` without crossing another `[` or `\n`
+    let b = openBracket + 1;
+    while (
+      b < text.length &&
+      text.charCodeAt(b) !== 93 && // ']'
+      text.charCodeAt(b) !== 91 && // '['
+      text.charCodeAt(b) !== 10 // '\n'
+    ) {
+      b++;
+    }
+
+    if (
+      b < text.length &&
+      text.charCodeAt(b) === 93 &&
+      b + 1 < text.length &&
+      text.charCodeAt(b + 1) === 40 // '('
+    ) {
+      const label = text.slice(openBracket + 1, b);
+      if (!isImage && label.length === 0) {
+        parts.push(text.slice(i, b + 2));
+        i = b + 2;
+        continue;
+      }
+
+      let p = b + 2;
+      let parenDepth = 1;
+      while (p < text.length && parenDepth > 0) {
+        const ch = text.charCodeAt(p);
+        if (ch === 10 || ch === 91) {
+          // '\n' or '['
+          break;
+        }
+        if (ch === 40) {
+          parenDepth++;
+        } else if (ch === 41) {
+          parenDepth--;
+        }
+        p++;
+      }
+
+      if (parenDepth === 0) {
+        parts.push(label);
+        i = p;
+        continue;
+      }
+
+      // Unclosed `(`: emit scanned segment once and advance linearly past `p`
+      parts.push(text.slice(i, p));
+      i = p;
+      continue;
+    }
+
+    // Not a valid `[label](...)`: advance linearly to `b` (or `b + 1` if `]`)
+    const advanceTo =
+      b < text.length && text.charCodeAt(b) === 91
+        ? b > openBracket + 1 && text.charCodeAt(b - 1) === 33
+          ? b - 1
+          : b
+        : Math.min(text.length, b + 1);
+    parts.push(text.slice(i, advanceTo));
+    i = advanceTo;
+  }
+
+  return parts.join('');
+}
+
+function stripFencedCodeBlocksLinear(text: string): string {
+  const fence = '```';
+  if (!text.includes(fence)) {
+    return text;
+  }
+  const parts: string[] = [];
+  let pos = 0;
+
+  while (pos < text.length) {
+    const open = text.indexOf(fence, pos);
+    if (open === -1) {
+      parts.push(text.slice(pos));
+      break;
+    }
+    if (open > pos) {
+      parts.push(text.slice(pos, open));
+    }
+    let bodyStart = open + 3;
+    while (bodyStart < text.length) {
+      const c = text.charCodeAt(bodyStart);
+      const isLangChar =
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 45 ||
+        c === 95;
+      if (!isLangChar) break;
+      bodyStart++;
+    }
+    if (bodyStart < text.length && text.charCodeAt(bodyStart) === 10) {
+      bodyStart++;
+    }
+    const close = text.indexOf(fence, bodyStart);
+    if (close === -1) {
+      parts.push(text.slice(open));
+      break;
+    }
+    parts.push(text.slice(bodyStart, close));
+    pos = close + 3;
+  }
+
+  return parts.join('');
+}
+
+function stripPairedTokenLinear(text: string, token: '**' | '__'): string {
+  if (!text.includes(token)) {
+    return text;
+  }
+  const parts: string[] = [];
+  let pos = 0;
+
+  while (pos < text.length) {
+    const open = text.indexOf(token, pos);
+    if (open === -1) {
+      parts.push(text.slice(pos));
+      break;
+    }
+    const close = text.indexOf(token, open + token.length);
+    if (close === -1) {
+      parts.push(text.slice(pos));
+      break;
+    }
+    const newlineBetween = text.indexOf('\n', open + token.length);
+    if (newlineBetween !== -1 && newlineBetween < close) {
+      parts.push(text.slice(pos, newlineBetween + 1));
+      pos = newlineBetween + 1;
+      continue;
+    }
+    if (open > pos) {
+      parts.push(text.slice(pos, open));
+    }
+    parts.push(text.slice(open + token.length, close));
+    pos = close + token.length;
+  }
+
+  return parts.join('');
+}
+
+function stripInlineBackticksLinear(text: string): string {
+  if (!text.includes('`')) {
+    return text;
+  }
+  const parts: string[] = [];
+  let i = 0;
+  let noClosingBacktick = false;
+
+  while (i < text.length) {
+    const tickStart = text.indexOf('`', i);
+    if (tickStart === -1 || noClosingBacktick) {
+      parts.push(text.slice(i));
+      break;
+    }
+    if (tickStart > i) {
+      parts.push(text.slice(i, tickStart));
+    }
+    let tickEnd = tickStart;
+    while (tickEnd < text.length && text.charCodeAt(tickEnd) === 96) {
+      tickEnd++;
+    }
+    const closeStart = text.indexOf('`', tickEnd);
+    if (closeStart === -1) {
+      noClosingBacktick = true;
+      parts.push(text.slice(tickStart));
+      break;
+    }
+    let closeEnd = closeStart;
+    while (closeEnd < text.length && text.charCodeAt(closeEnd) === 96) {
+      closeEnd++;
+    }
+    parts.push(text.slice(tickEnd, closeStart));
+    i = closeEnd;
+  }
+
+  return parts.join('');
+}
+
+/**
+ * Strips raw Markdown formatting tokens in guaranteed linear `O(N)` time so
+ * primary card bullets and headlines render as crisp structured text instead
+ * of unparsed Markdown walls.
  */
 export function stripMarkdownFormatting(text: string): string {
-  return text
-    .replace(/```[a-zA-Z0-9_-]*\n?([\s\S]*?)```/g, '$1')
-    .replace(/!\[([^\]]*)\]\((?:[^()]+|\([^()]*\))*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\((?:[^()]+|\([^()]*\))*\)/g, '$1')
-    .replace(/^\s*#{1,6}\s+/gm, '')
-    .replace(/(\*\*|__)(.*?)\1/g, '$2')
-    .replace(/\*(\S(?:[^*\n]*\S)?)\*/g, '$1')
-    .replace(/`+([^`]*)`+/g, '$1')
-    .replace(/[ \t]+/g, ' ')
-    .trim();
+  let out = stripFencedCodeBlocksLinear(text);
+  out = stripMarkdownLinksLinear(out);
+  out = out.replace(/^[ \t]*#{1,6}[ \t]+/gm, '');
+  out = stripPairedTokenLinear(out, '**');
+  out = stripPairedTokenLinear(out, '__');
+  out = out.replace(/\*([^*\s\n][^*\n]*)\*/g, (full, inner: string) =>
+    inner.endsWith(' ') || inner.endsWith('\t') ? full : inner,
+  );
+  out = stripInlineBackticksLinear(out);
+  return out.replace(/[ \t]+/g, ' ').trim();
 }
 
 /**
@@ -164,8 +357,9 @@ function extractInlineMetrics(text: string): BriefingMetricItem[] {
 
   const currencyWithLabel = /(\$[0-9][0-9,.]*[kKmMbB]?)\s+([A-Za-z]{2,16})\b/g;
   for (const match of text.matchAll(currencyWithLabel)) {
-    const value = match[1];
-    const label = match[2];
+    const value = sanitizeUntrustedText(match[1]);
+    const label = sanitizeUntrustedText(match[2]);
+    if (!value || !label) continue;
     const key = `${label.toLowerCase()}:${value}`;
     if (!seen.has(key) && metrics.length < 4) {
       seen.add(key);
@@ -175,7 +369,8 @@ function extractInlineMetrics(text: string): BriefingMetricItem[] {
 
   const pctPattern = /\b(?:by\s+)?([+-]?[0-9]+(?:\.[0-9]+)?%)/gi;
   for (const match of text.matchAll(pctPattern)) {
-    const value = match[1];
+    const value = sanitizeUntrustedText(match[1]);
+    if (!value) continue;
     const key = `pct:${value}`;
     if (!seen.has(key) && metrics.length < 4) {
       seen.add(key);
@@ -191,6 +386,74 @@ interface NormalizedBriefingResult {
   dataModel: Record<string, unknown>;
 }
 
+function finalizeBriefingResult(
+  rawHeadline: string,
+  rawBullets: string[],
+  metrics: BriefingMetricItem[],
+  charCount: number,
+  truncated: boolean,
+  rawTranscript?: string,
+): NormalizedBriefingResult {
+  const headline =
+    truncatePlain(sanitizeMarkdownProse(rawHeadline), 64) || 'Operational Briefing';
+
+  const cleanedBullets: string[] = [];
+  let remainingBudget = MAX_INLINE_PROSE_CHARS - headline.length;
+
+  for (const b of rawBullets) {
+    if (cleanedBullets.length >= 3) break;
+    const sanitizedBullet = sanitizeMarkdownProse(b);
+    if (!sanitizedBullet) continue;
+    const spaceCost = cleanedBullets.length > 0 ? 1 : 0;
+    const cap = Math.min(MAX_INLINE_PROSE_CHARS, remainingBudget - spaceCost);
+    if (cap < 1) break;
+    const finalBullet = sanitizeUntrustedText(truncatePlain(sanitizedBullet, cap));
+    if (!finalBullet) continue;
+    cleanedBullets.push(finalBullet);
+    remainingBudget -= finalBullet.length + spaceCost;
+  }
+
+  if (cleanedBullets.length === 0) {
+    const fallbackBullet =
+      sanitizeUntrustedText(
+        truncatePlain(headline, Math.max(1, MAX_INLINE_PROSE_CHARS - headline.length)),
+      ) || 'Nominal';
+    cleanedBullets.push(fallbackBullet);
+  }
+
+  const sanitizedMetrics = sanitizeJsonValue(metrics).filter(
+    (m) =>
+      m.label.length > 0 &&
+      (typeof m.value === 'number' || m.value.length > 0),
+  );
+
+  const sanitizedTranscript =
+    rawTranscript !== undefined ? sanitizeMarkdownProse(rawTranscript) : undefined;
+
+  const props = sanitizeJsonValue<BriefingCardProps>({
+    headline,
+    bullets: cleanedBullets,
+    charCount,
+    truncated,
+    rawTranscriptCollapsed: true,
+    ...(sanitizedMetrics.length > 0 ? { metrics: sanitizedMetrics } : {}),
+  });
+
+  const dataModel = sanitizeJsonValue<Record<string, unknown>>({
+    headline: props.headline,
+    bullets: props.bullets,
+    ...(props.metrics && props.metrics.length > 0 ? { metrics: props.metrics } : {}),
+    charCount,
+    truncated,
+    ...(truncated && sanitizedTranscript !== undefined
+      ? { rawTranscript: sanitizedTranscript }
+      : {}),
+    rawTranscriptCollapsed: true,
+  });
+
+  return { props, dataModel };
+}
+
 function normalizeProseToBriefing(rawInput: string): NormalizedBriefingResult {
   const sanitizedTranscript = sanitizeMarkdownProse(rawInput);
   const plainText = sanitizedTranscript || 'Operational Briefing';
@@ -203,17 +466,19 @@ function normalizeProseToBriefing(rawInput: string): NormalizedBriefingResult {
 
   const colonMatch = plainText.match(/^([^.!?:\n]{3,60}):\s+([\s\S]+)$/);
   if (colonMatch) {
-    headline = truncatePlain(colonMatch[1], 64);
-    bodyText = colonMatch[2].trim();
+    headline = truncatePlain(sanitizeMarkdownProse(colonMatch[1]), 64) || headline;
+    bodyText = sanitizeMarkdownProse(colonMatch[2]);
   } else {
     const segments = plainText
       .split(/(?:\r?\n)+|(?<=[.!?])\s+/)
       .map((s) => s.replace(/^[-*•\d.)]+\s+/, '').trim())
       .filter((s) => s.length > 0);
     if (segments.length > 1 || wasOverThreshold) {
-      headline = truncatePlain(segments[0] ?? 'Operational Briefing', 64);
-      bodyText =
+      headline =
+        truncatePlain(sanitizeMarkdownProse(segments[0] ?? headline), 64) || headline;
+      const joinedRest =
         segments.length > 1 ? segments.slice(1).join(' ') : (segments[0] ?? plainText);
+      bodyText = sanitizeMarkdownProse(joinedRest);
     }
   }
 
@@ -223,31 +488,18 @@ function normalizeProseToBriefing(rawInput: string): NormalizedBriefingResult {
     !wasOverThreshold &&
     headline.length + bodyText.length <= MAX_INLINE_PROSE_CHARS
   ) {
-    const bullets = [bodyText || headline];
-    const props: BriefingCardProps = {
+    return finalizeBriefingResult(
       headline,
-      bullets,
-      charCount: sanitizedTranscript.length,
-      truncated: false,
-      rawTranscriptCollapsed: true,
-      ...(metrics.length > 0 ? { metrics } : {}),
-    };
-    return {
-      props,
-      dataModel: {
-        headline,
-        bullets,
-        ...(metrics.length > 0 ? { metrics } : {}),
-        charCount: sanitizedTranscript.length,
-        truncated: false,
-        rawTranscriptCollapsed: true,
-      },
-    };
+      [bodyText || headline],
+      metrics,
+      sanitizedTranscript.length,
+      false,
+    );
   }
 
   const rawSentences = bodyText
     .split(/(?:\r?\n)+|(?<=[.!?])\s+/)
-    .map((s) => s.replace(/^[-*•\d.)]+\s+/, '').trim())
+    .map((s) => sanitizeMarkdownProse(s.replace(/^[-*•\d.)]+\s+/, '')))
     .filter((s) => s.length > 0);
 
   const uniqueCandidates: string[] = [];
@@ -268,36 +520,29 @@ function normalizeProseToBriefing(rawInput: string): NormalizedBriefingResult {
     const joinSpaceCost = bullets.length > 0 ? 1 : 0;
     const perBulletCap = Math.min(110, remainingBudget - joinSpaceCost);
     if (perBulletCap < 20) break;
-    const bullet = truncatePlain(candidate, perBulletCap);
+    const bullet = sanitizeUntrustedText(truncatePlain(candidate, perBulletCap));
+    if (!bullet) continue;
     bullets.push(bullet);
     remainingBudget -= bullet.length + joinSpaceCost;
   }
 
-  if (bullets.length === 0) {
-    bullets.push(truncatePlain(bodyText, Math.max(16, remainingBudget)));
+  if (bullets.length === 0 && bodyText.length > 0) {
+    const single = sanitizeUntrustedText(
+      truncatePlain(bodyText, Math.max(16, remainingBudget)),
+    );
+    if (single) {
+      bullets.push(single);
+    }
   }
 
-  const props: BriefingCardProps = {
+  return finalizeBriefingResult(
     headline,
     bullets,
-    charCount: sanitizedTranscript.length,
-    truncated: true,
-    rawTranscriptCollapsed: true,
-    ...(metrics.length > 0 ? { metrics } : {}),
-  };
-
-  return {
-    props,
-    dataModel: {
-      headline,
-      bullets,
-      ...(metrics.length > 0 ? { metrics } : {}),
-      charCount: sanitizedTranscript.length,
-      truncated: true,
-      rawTranscript: sanitizedTranscript,
-      rawTranscriptCollapsed: true,
-    },
-  };
+    metrics,
+    sanitizedTranscript.length,
+    true,
+    sanitizedTranscript,
+  );
 }
 
 export interface CompileAgentOutputInput {
@@ -329,51 +574,61 @@ export function compileAgentOutputToA2ui(
 
     if (sanitizedCard.component === 'BriefingCard') {
       const sanitizedHeadline = sanitizeMarkdownProse(sanitizedCard.props.headline);
-      const sanitizedBullets = sanitizedCard.props.bullets.map((b) =>
-        sanitizeMarkdownProse(b),
-      );
+      const sanitizedBullets = sanitizedCard.props.bullets
+        .map((b) => sanitizeMarkdownProse(b))
+        .filter((b) => b.length > 0);
       sanitizedCard.props = {
         ...sanitizedCard.props,
         headline: sanitizedHeadline || 'Operational Briefing',
-        bullets: sanitizedBullets.filter((b) => b.length > 0),
+        bullets:
+          sanitizedBullets.length > 0
+            ? sanitizedBullets
+            : [sanitizedHeadline || 'Operational Briefing'],
       };
-      if (sanitizedCard.props.bullets.length === 0) {
-        sanitizedCard.props.bullets = [sanitizedCard.props.headline];
-      }
 
       const combinedLen =
         sanitizedCard.props.headline.length +
         sanitizedCard.props.bullets.join(' ').length;
       if (combinedLen > MAX_INLINE_PROSE_CHARS) {
-        autoOverflowTranscript = `${sanitizedCard.props.headline}: ${sanitizedCard.props.bullets.join(' ')}`;
-        const normalized = normalizeProseToBriefing(autoOverflowTranscript);
+        const joinedOverflow = sanitizeMarkdownProse(
+          `${sanitizedCard.props.headline}: ${sanitizedCard.props.bullets.join(' ')}`,
+        );
+        autoOverflowTranscript = joinedOverflow;
+        const normalized = normalizeProseToBriefing(joinedOverflow);
         sanitizedCard.props = {
           ...sanitizedCard.props,
           headline: normalized.props.headline,
           bullets: normalized.props.bullets,
-          charCount: autoOverflowTranscript.length,
+          charCount: joinedOverflow.length,
           truncated: true,
           rawTranscriptCollapsed: true,
         };
       }
     }
 
-    const parsedCard = BotWorldCardPayloadSchema.parse(sanitizedCard);
+    const finalCardPayload = BotWorldCardPayloadSchema.parse(
+      sanitizeJsonValue(sanitizedCard),
+    );
     const sanitizedRawText =
       typeof input.rawText === 'string'
         ? sanitizeMarkdownProse(input.rawText)
-        : autoOverflowTranscript;
+        : autoOverflowTranscript !== undefined
+          ? sanitizeMarkdownProse(autoOverflowTranscript)
+          : undefined;
 
-    const dataModel: Record<string, unknown> = {
-      cardComponent: parsedCard.component,
-      ...parsedCard.props,
+    const finalProps = sanitizeJsonValue(
+      finalCardPayload.props as Record<string, unknown>,
+    );
+    const finalDataModel = sanitizeJsonValue<Record<string, unknown>>({
+      cardComponent: finalCardPayload.component,
+      ...finalProps,
       ...(sanitizedRawText !== undefined && sanitizedRawText.length > 0
         ? {
             rawTranscript: sanitizedRawText,
             rawTranscriptCollapsed: true,
           }
         : {}),
-    };
+    });
 
     const stream: A2uiEnvelope[] = [
       {
@@ -384,8 +639,8 @@ export function compileAgentOutputToA2ui(
         components: [
           {
             id: 'root',
-            component: parsedCard.component,
-            props: parsedCard.props as Record<string, unknown>,
+            component: finalCardPayload.component,
+            props: finalProps,
           },
         ],
       },
@@ -394,7 +649,7 @@ export function compileAgentOutputToA2ui(
         version: A2UI_PROTOCOL_VERSION,
         surfaceId,
         path: '/',
-        dataModel,
+        dataModel: finalDataModel,
       },
       {
         type: 'beginRendering',
@@ -410,6 +665,8 @@ export function compileAgentOutputToA2ui(
 
   if (typeof input.rawText === 'string') {
     const { props, dataModel } = normalizeProseToBriefing(input.rawText);
+    const finalProps = sanitizeJsonValue(props as unknown as Record<string, unknown>);
+    const finalDataModel = sanitizeJsonValue(dataModel);
 
     const stream: A2uiEnvelope[] = [
       {
@@ -421,7 +678,7 @@ export function compileAgentOutputToA2ui(
           {
             id: 'root',
             component: 'BriefingCard',
-            props: props as unknown as Record<string, unknown>,
+            props: finalProps,
           },
         ],
       },
@@ -430,7 +687,7 @@ export function compileAgentOutputToA2ui(
         version: A2UI_PROTOCOL_VERSION,
         surfaceId,
         path: '/',
-        dataModel,
+        dataModel: finalDataModel,
       },
       {
         type: 'beginRendering',
@@ -467,10 +724,13 @@ export function buildDeliverablePassportSurface(
   const parsedRecord = DeliverableRecordSchema.parse(record);
   const parsedEvents = CustodyEventsListSchema.parse(events);
 
-  const sanitizedTitle = truncatePlain(
-    sanitizeUntrustedText(parsedRecord.title) || parsedRecord.code,
-    MAX_INLINE_PROSE_CHARS,
-  );
+  const sanitizedTitle =
+    sanitizeUntrustedText(
+      truncatePlain(
+        sanitizeUntrustedText(parsedRecord.title) || parsedRecord.code,
+        MAX_INLINE_PROSE_CHARS,
+      ),
+    ) || parsedRecord.code;
 
   const stageIndex = DELIVERABLE_STAGES.indexOf(parsedRecord.stage);
   const stages = [...DELIVERABLE_STAGES];
@@ -518,7 +778,7 @@ export function buildDeliverablePassportSurface(
     },
   ];
 
-  const passportProps: DeliverablePassportCardProps = {
+  const passportProps = sanitizeJsonValue<DeliverablePassportCardProps>({
     deliverableId: parsedRecord.id,
     workspaceId: parsedRecord.workspaceId,
     code: parsedRecord.code,
@@ -535,12 +795,12 @@ export function buildDeliverablePassportSurface(
     isBottlenecked,
     custodyEvents: sortedEvents,
     actions,
-  };
+  });
 
-  const dataModel: Record<string, unknown> = {
+  const dataModel = sanitizeJsonValue<Record<string, unknown>>({
     deliverable: {
       ...parsedRecord,
-      title: sanitizedTitle,
+      title: passportProps.title,
     },
     stages,
     stageSteps,
@@ -552,7 +812,7 @@ export function buildDeliverablePassportSurface(
       isBottlenecked,
     },
     actions,
-  };
+  });
 
   const stream: A2uiEnvelope[] = [
     {
