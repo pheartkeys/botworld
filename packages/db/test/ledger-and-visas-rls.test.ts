@@ -573,6 +573,196 @@ describe('Plan 2 PostgreSQL FORCE RLS for Gatekeeper, Double-Entry Ledger, Escro
       LedgerRepo.getAccountBalanceUnits(tx, wsOrigin, 'AVAILABLE'),
     );
     expect(originAvail).toBe(100);
+
+    // Out-of-order equal-amount multi-hold settlement:
+    // wsClient places two equal-amount 300-unit holds H1 (t=7000) and H2 (t=7100) for wsRemixer;
+    // wsRemixer settles H2 FIRST via escrowHoldId: H2.id, then settles H1 SECOND via escrowHoldId: H1.id without stranding H1!
+    const { holdH1, holdH2 } = await withTenantContext(pool, { workspaceId: wsClient }, async (tx) => {
+      await LedgerRepo.insertBalancedJournal(tx, {
+        idempotencyKey: 'hold-multi-h1',
+        memo: 'Hold H1 (300)',
+        postings: [
+          { accountKey: `${wsClient}:AVAILABLE`, direction: 'DEBIT', amountUnits: 300 },
+          { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'CREDIT', amountUnits: 300 },
+        ],
+        nowMs: 7_000,
+      });
+      const h1 = await LedgerRepo.insertEscrowHold(tx, {
+        payerWorkspaceId: wsClient,
+        payeeWorkspaceId: wsRemixer,
+        rail: 'WORKSPACE_CREDITS',
+        amountUnits: 300,
+        idempotencyKey: 'multi-hold-h1',
+        createdAtMs: 7_000,
+      });
+
+      await LedgerRepo.insertBalancedJournal(tx, {
+        idempotencyKey: 'hold-multi-h2',
+        memo: 'Hold H2 (300)',
+        postings: [
+          { accountKey: `${wsClient}:AVAILABLE`, direction: 'DEBIT', amountUnits: 300 },
+          { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'CREDIT', amountUnits: 300 },
+        ],
+        nowMs: 7_100,
+      });
+      const h2 = await LedgerRepo.insertEscrowHold(tx, {
+        payerWorkspaceId: wsClient,
+        payeeWorkspaceId: wsRemixer,
+        rail: 'WORKSPACE_CREDITS',
+        amountUnits: 300,
+        idempotencyKey: 'multi-hold-h2',
+        createdAtMs: 7_100,
+      });
+
+      return { holdH1: h1, holdH2: h2 };
+    });
+
+    await withTenantContext(pool, { workspaceId: wsRemixer }, async (tx) => {
+      // Settle newer hold H2 FIRST
+      await LedgerRepo.insertBalancedJournal(tx, {
+        idempotencyKey: 'release-multi-h2-first',
+        memo: 'Settle H2 out of order first',
+        escrowHoldId: holdH2.id,
+        postings: [
+          { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'DEBIT', amountUnits: 300 },
+          { accountKey: `${wsRemixer}:AVAILABLE`, direction: 'CREDIT', amountUnits: 300 },
+        ],
+        nowMs: 7_200,
+      });
+      const releasedH2 = await LedgerRepo.updateEscrowHoldStatus(tx, {
+        id: holdH2.id,
+        status: 'RELEASED',
+        nowMs: 7_200,
+      });
+      expect(releasedH2.status).toBe('RELEASED');
+
+      // Re-using H2's escrowHoldId under a new idempotencyKey fails closed
+      await expect(
+        LedgerRepo.insertBalancedJournal(tx, {
+          idempotencyKey: 'release-multi-h2-replay',
+          memo: 'Attempt to reuse already-settled H2',
+          escrowHoldId: holdH2.id,
+          postings: [
+            { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'DEBIT', amountUnits: 300 },
+            { accountKey: `${wsRemixer}:AVAILABLE`, direction: 'CREDIT', amountUnits: 300 },
+          ],
+          nowMs: 7_250,
+        }),
+      ).rejects.toThrow(/UNAUTHORIZED_LEDGER_DEBIT/);
+
+      // Settle older hold H1 SECOND — succeeds cleanly because H2 stamped H2.settled_journal_id, not H1!
+      await LedgerRepo.insertBalancedJournal(tx, {
+        idempotencyKey: 'release-multi-h1-second',
+        memo: 'Settle H1 second',
+        escrowHoldId: holdH1.id,
+        postings: [
+          { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'DEBIT', amountUnits: 300 },
+          { accountKey: `${wsRemixer}:AVAILABLE`, direction: 'CREDIT', amountUnits: 300 },
+        ],
+        nowMs: 7_300,
+      });
+      const releasedH1 = await LedgerRepo.updateEscrowHoldStatus(tx, {
+        id: holdH1.id,
+        status: 'RELEASED',
+        nowMs: 7_300,
+      });
+      expect(releasedH1.status).toBe('RELEASED');
+
+      const finalRemixerAvail = await LedgerRepo.getAccountBalanceUnits(tx, wsRemixer, 'AVAILABLE');
+      expect(finalRemixerAvail).toBe(900 + 300 + 300);
+    });
+
+    // Payer-initiated out-of-order refund with explicit escrowHoldId also stamps settled_journal_id on H4 without stranding H3
+    const { holdH3, holdH4 } = await withTenantContext(pool, { workspaceId: wsClient }, async (tx) => {
+      await LedgerRepo.insertBalancedJournal(tx, {
+        idempotencyKey: 'hold-multi-h3',
+        memo: 'Hold H3 (100)',
+        postings: [
+          { accountKey: `${wsClient}:AVAILABLE`, direction: 'DEBIT', amountUnits: 100 },
+          { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'CREDIT', amountUnits: 100 },
+        ],
+        nowMs: 7_400,
+      });
+      const h3 = await LedgerRepo.insertEscrowHold(tx, {
+        payerWorkspaceId: wsClient,
+        payeeWorkspaceId: wsRemixer,
+        rail: 'WORKSPACE_CREDITS',
+        amountUnits: 100,
+        idempotencyKey: 'multi-hold-h3',
+        createdAtMs: 7_400,
+      });
+
+      await LedgerRepo.insertBalancedJournal(tx, {
+        idempotencyKey: 'hold-multi-h4',
+        memo: 'Hold H4 (100)',
+        postings: [
+          { accountKey: `${wsClient}:AVAILABLE`, direction: 'DEBIT', amountUnits: 100 },
+          { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'CREDIT', amountUnits: 100 },
+        ],
+        nowMs: 7_450,
+      });
+      const h4 = await LedgerRepo.insertEscrowHold(tx, {
+        payerWorkspaceId: wsClient,
+        payeeWorkspaceId: wsRemixer,
+        rail: 'WORKSPACE_CREDITS',
+        amountUnits: 100,
+        idempotencyKey: 'multi-hold-h4',
+        createdAtMs: 7_450,
+      });
+
+      // Payer refunds newer H4 first passing escrowHoldId: h4.id
+      await LedgerRepo.insertBalancedJournal(tx, {
+        idempotencyKey: 'refund-multi-h4-first',
+        memo: 'Refund H4 out of order',
+        escrowHoldId: h4.id,
+        postings: [
+          { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'DEBIT', amountUnits: 100 },
+          { accountKey: `${wsClient}:AVAILABLE`, direction: 'CREDIT', amountUnits: 100 },
+        ],
+        nowMs: 7_500,
+      });
+      // Re-using H4's escrowHoldId even before updateEscrowHoldStatus fails closed
+      await expect(
+        LedgerRepo.insertBalancedJournal(tx, {
+          idempotencyKey: 'refund-multi-h4-replay',
+          memo: 'Double-refund H4',
+          escrowHoldId: h4.id,
+          postings: [
+            { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'DEBIT', amountUnits: 100 },
+            { accountKey: `${wsClient}:AVAILABLE`, direction: 'CREDIT', amountUnits: 100 },
+          ],
+          nowMs: 7_510,
+        }),
+      ).rejects.toThrow(/UNAUTHORIZED_LEDGER_DEBIT/);
+
+      await LedgerRepo.updateEscrowHoldStatus(tx, {
+        id: h4.id,
+        status: 'REFUNDED',
+        nowMs: 7_500,
+      });
+
+      return { holdH3: h3, holdH4: h4 };
+    });
+    expect(holdH4.amountUnits).toBe(100);
+
+    await withTenantContext(pool, { workspaceId: wsRemixer }, async (tx) => {
+      await LedgerRepo.insertBalancedJournal(tx, {
+        idempotencyKey: 'release-multi-h3-after-h4-refund',
+        memo: 'Settle H3 after H4 refund',
+        escrowHoldId: holdH3.id,
+        postings: [
+          { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'DEBIT', amountUnits: 100 },
+          { accountKey: `${wsRemixer}:AVAILABLE`, direction: 'CREDIT', amountUnits: 100 },
+        ],
+        nowMs: 7_600,
+      });
+      const releasedH3 = await LedgerRepo.updateEscrowHoldStatus(tx, {
+        id: holdH3.id,
+        status: 'RELEASED',
+        nowMs: 7_600,
+      });
+      expect(releasedH3.status).toBe('RELEASED');
+    });
   });
 
   it('enforces Gatekeeper RLS, single-use human approval grants, and advisory-locked rolling-24h autopilot caps', async () => {

@@ -480,12 +480,15 @@ $$;
 REVOKE ALL ON FUNCTION ledger_ensure_accounts(UUID, BIGINT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ledger_ensure_accounts(UUID, BIGINT) TO botworld_app;
 
+DROP FUNCTION IF EXISTS ledger_post_balanced_journal(TEXT, TEXT, TEXT, JSONB, BIGINT);
+
 CREATE OR REPLACE FUNCTION ledger_post_balanced_journal(
   p_idempotency_key TEXT,
   p_memo TEXT,
   p_rail TEXT,
   p_postings_json JSONB,
-  p_now_ms BIGINT
+  p_now_ms BIGINT,
+  p_escrow_hold_id UUID DEFAULT NULL
 )
 RETURNS TABLE (
   journal_id UUID,
@@ -517,6 +520,8 @@ DECLARE
   total_credits BIGINT := 0;
   debited_system_issuance BOOLEAN := false;
   non_caller_credit_exists BOOLEAN := false;
+  caller_escrow_debit_units BIGINT := 0;
+  explicit_hold_claimed BOOLEAN := false;
   escrow_debit_rec RECORD;
   matched_hold_id UUID;
   v_claimed_holds JSONB := '[]'::jsonb;
@@ -598,6 +603,10 @@ BEGIN
             caller_ws_uuid, acct_ws;
         END IF;
 
+        IF dir = 'DEBIT' AND acct_bucket = 'ESCROW_HELD' AND acct_ws = caller_ws_uuid THEN
+          caller_escrow_debit_units := caller_escrow_debit_units + amt;
+        END IF;
+
         PERFORM public.ledger_ensure_accounts(acct_ws, p_now_ms);
       END IF;
 
@@ -662,6 +671,7 @@ BEGIN
         AND eh.payer_workspace_id = escrow_debit_rec.workspace_id
         AND (eh.payee_workspace_id = caller_ws_uuid OR eh.payer_workspace_id = caller_ws_uuid)
         AND escrow_debit_rec.debited_escrow_units <= eh.amount_units
+        AND (p_escrow_hold_id IS NULL OR eh.id = p_escrow_hold_id)
       ORDER BY (eh.amount_units - escrow_debit_rec.debited_escrow_units) ASC, eh.created_at_ms ASC
       LIMIT 1
       FOR UPDATE;
@@ -671,8 +681,34 @@ BEGIN
           caller_ws_uuid, escrow_debit_rec.debited_escrow_units, escrow_debit_rec.workspace_id;
       END IF;
 
+      IF p_escrow_hold_id IS NOT NULL AND matched_hold_id = p_escrow_hold_id THEN
+        explicit_hold_claimed := true;
+      END IF;
+
       v_claimed_holds := v_claimed_holds || jsonb_build_array(jsonb_build_object('hold_id', matched_hold_id));
     END LOOP;
+
+    -- When p_escrow_hold_id is explicitly supplied on a payer-initiated ESCROW_HELD release/refund,
+    -- verify & lock that exact HELD row and stamp settled_journal_id as well.
+    IF p_escrow_hold_id IS NOT NULL AND NOT explicit_hold_claimed THEN
+      SELECT eh.id
+      INTO matched_hold_id
+      FROM public.escrow_holds eh
+      WHERE eh.id = p_escrow_hold_id
+        AND eh.status = 'HELD'
+        AND eh.settled_journal_id IS NULL
+        AND eh.payer_workspace_id = caller_ws_uuid
+        AND caller_escrow_debit_units > 0
+        AND caller_escrow_debit_units <= eh.amount_units
+      FOR UPDATE;
+
+      IF matched_hold_id IS NULL THEN
+        RAISE EXCEPTION 'UNAUTHORIZED_LEDGER_DEBIT: escrowHoldId % is not an active unclaimed HELD hold for payer % covering % units',
+          p_escrow_hold_id, caller_ws_uuid, caller_escrow_debit_units;
+      END IF;
+
+      v_claimed_holds := v_claimed_holds || jsonb_build_array(jsonb_build_object('hold_id', matched_hold_id));
+    END IF;
 
     -- Lock & update account balances in deterministic account_key order without temp tables
     FOR acct_delta_rec IN
@@ -790,8 +826,8 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION ledger_post_balanced_journal(TEXT, TEXT, TEXT, JSONB, BIGINT) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION ledger_post_balanced_journal(TEXT, TEXT, TEXT, JSONB, BIGINT) TO botworld_app;
+REVOKE ALL ON FUNCTION ledger_post_balanced_journal(TEXT, TEXT, TEXT, JSONB, BIGINT, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION ledger_post_balanced_journal(TEXT, TEXT, TEXT, JSONB, BIGINT, UUID) TO botworld_app;
 
 CREATE OR REPLACE FUNCTION record_processed_webhook_event(
   p_provider TEXT,

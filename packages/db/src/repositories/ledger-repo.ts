@@ -43,6 +43,10 @@ export interface ConnectedPaymentAccountRecord {
   updatedAtMs: number;
 }
 
+export type InsertBalancedJournalInput = LedgerPostingInput & {
+  escrowHoldId?: string;
+};
+
 export interface UpsertConnectedPaymentAccountInput {
   workspaceId?: string;
   provider?: string;
@@ -214,7 +218,7 @@ export const LedgerRepo = {
    */
   async insertBalancedJournal(
     tx: DbClient,
-    input: LedgerPostingInput,
+    input: InsertBalancedJournalInput,
   ): Promise<LedgerJournalReceipt> {
     validatePostingsOrThrow(input.postings);
     const nowMs = input.nowMs ?? Date.now();
@@ -222,8 +226,15 @@ export const LedgerRepo = {
 
     try {
       const res = await tx.query<JournalFnRow>(
-        `SELECT * FROM ledger_post_balanced_journal($1, $2, $3, $4::jsonb, $5)`,
-        [input.idempotencyKey, input.memo, rail, JSON.stringify(input.postings), nowMs],
+        `SELECT * FROM ledger_post_balanced_journal($1, $2, $3, $4::jsonb, $5, $6::uuid)`,
+        [
+          input.idempotencyKey,
+          input.memo,
+          rail,
+          JSON.stringify(input.postings),
+          nowMs,
+          input.escrowHoldId ?? null,
+        ],
       );
       const row = res.rows[0];
       if (!row) {
