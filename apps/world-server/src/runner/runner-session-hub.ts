@@ -23,6 +23,7 @@ export interface AuthenticateRunnerHandshakeInput {
   signatureBase64: string;
   capabilities: RunnerProvider[];
   sendJob: (req: RunnerJobRequest) => Promise<RunnerJobResult>;
+  onEvict?: (reason: string) => void;
 }
 
 export interface ActiveRunnerSession {
@@ -31,6 +32,7 @@ export interface ActiveRunnerSession {
   readonly capabilities: readonly RunnerProvider[];
   readonly connectedAtMs: number;
   readonly sendJob: (req: RunnerJobRequest) => Promise<RunnerJobResult>;
+  readonly onEvict?: (reason: string) => void;
 }
 
 interface RegisteredRunnerKey {
@@ -57,7 +59,14 @@ function assertNonEmptyTrimmed(value: string, fieldName: string): string {
   if (!trimmed) {
     throw new Error(`${fieldName} must be a non-empty string`);
   }
+  if (trimmed.includes('\0')) {
+    throw new Error(`${fieldName} must not contain null bytes`);
+  }
   return trimmed;
+}
+
+function makeChallengeKey(runnerId: string, nonce: string): string {
+  return `${runnerId}\0${nonce}`;
 }
 
 /**
@@ -81,13 +90,34 @@ export class RunnerSessionHub {
   registerRunnerPublicKey(input: RegisterRunnerPublicKeyInput): void {
     const runnerId = assertNonEmptyTrimmed(input.runnerId, 'runnerId');
     const workspaceId = assertNonEmptyTrimmed(input.workspaceId, 'workspaceId');
-    const publicKeyPem = assertNonEmptyTrimmed(input.publicKeyPem, 'publicKeyPem');
+    const publicKeyPem = input.publicKeyPem.trim();
+    if (!publicKeyPem) {
+      throw new Error('publicKeyPem must be a non-empty string');
+    }
 
     const publicKey = createPublicKey(publicKeyPem);
     if (publicKey.asymmetricKeyType !== 'ed25519') {
       throw new Error(
         `Runner "${runnerId}" publicKeyPem must be an Ed25519 key (received ${String(publicKey.asymmetricKeyType)})`,
       );
+    }
+
+    const previous = this.registeredKeys.get(runnerId);
+    const registrationChanged =
+      previous !== undefined &&
+      (previous.publicKeyPem !== publicKeyPem || previous.workspaceId !== workspaceId);
+
+    if (registrationChanged) {
+      for (const [challengeKey, record] of this.pendingChallenges.entries()) {
+        if (record.runnerId === runnerId) {
+          this.pendingChallenges.delete(challengeKey);
+        }
+      }
+      const evictionReason =
+        previous.workspaceId !== workspaceId
+          ? 'RUNNER_WORKSPACE_REASSIGNED'
+          : 'RUNNER_KEY_ROTATED';
+      this.evictActiveSession(runnerId, evictionReason);
     }
 
     this.registeredKeys.set(runnerId, {
@@ -104,7 +134,7 @@ export class RunnerSessionHub {
     this.pruneChallenges(now);
 
     const nonce = randomBytes(32).toString('base64url');
-    const challengeKey = `${trimmedRunnerId}:${nonce}`;
+    const challengeKey = makeChallengeKey(trimmedRunnerId, nonce);
     this.pendingChallenges.set(challengeKey, {
       runnerId: trimmedRunnerId,
       nonce,
@@ -119,12 +149,20 @@ export class RunnerSessionHub {
     const nonce = input.nonce?.trim() ?? '';
     const signatureBase64 = input.signatureBase64?.trim() ?? '';
 
-    if (!runnerId || !workspaceId || !nonce || !signatureBase64) {
+    if (
+      !runnerId ||
+      !workspaceId ||
+      !nonce ||
+      !signatureBase64 ||
+      runnerId.includes('\0') ||
+      workspaceId.includes('\0') ||
+      nonce.includes('\0')
+    ) {
       return false;
     }
 
     // Atomically consume single-use challenge nonce first to guarantee replay immunity
-    const challengeKey = `${runnerId}:${nonce}`;
+    const challengeKey = makeChallengeKey(runnerId, nonce);
     const challenge = this.pendingChallenges.get(challengeKey);
     this.pendingChallenges.delete(challengeKey);
 
@@ -175,13 +213,23 @@ export class RunnerSessionHub {
       return false;
     }
 
+    const existing = this.activeSessions.get(runnerId);
     this.activeSessions.set(runnerId, {
       runnerId,
       workspaceId,
       capabilities: parsedCapabilities,
       connectedAtMs: now,
       sendJob: input.sendJob,
+      onEvict: input.onEvict,
     });
+
+    if (existing?.onEvict && existing.onEvict !== input.onEvict) {
+      try {
+        existing.onEvict('RUNNER_SESSION_SUPERSEDED');
+      } catch {
+        // Ignore stale session teardown errors
+      }
+    }
 
     return true;
   }
@@ -222,6 +270,19 @@ export class RunnerSessionHub {
       matches.push(session);
     }
     return matches;
+  }
+
+  private evictActiveSession(runnerId: string, reason: string): void {
+    const existing = this.activeSessions.get(runnerId);
+    if (!existing) {
+      return;
+    }
+    this.activeSessions.delete(runnerId);
+    try {
+      existing.onEvict?.(reason);
+    } catch {
+      // Ignore socket close callback errors
+    }
   }
 
   private pruneChallenges(nowMs: number): void {

@@ -1,7 +1,8 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import type { Duplex } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { RunnerHandshakeFrame, RunnerJobRequest, RunnerJobResult } from '@botworld/shared';
 import {
   BotWorldRunnerDaemon,
@@ -270,6 +271,8 @@ describe('@botworld/runner safe CLI execution, Ed25519 signing & opt-in CDP guar
     const relay = new LocalCdpRelay({
       enableLocalCdp: true,
       cdpEndpoint: 'http://127.0.0.1:9222',
+      dnsLookup: async () => [{ address: '93.184.216.34' }],
+      fetchImpl: (async () => new Response('ok', { status: 200 })) as typeof fetch,
       cdpEvaluate: async (_endpoint, targetUrl) => `rendered:${targetUrl}`,
     });
 
@@ -279,12 +282,19 @@ describe('@botworld/runner safe CLI execution, Ed25519 signing & opt-in CDP guar
       'data:text/html,<h1>hi</h1>',
       'http://127.0.0.1:8080/internal',
       'http://localhost:3000/secret',
+      'http://localhost.:3000/secret',
+      'http://sub.localhost./secret',
+      'http://metadata.google.internal./computeMetadata/v1/',
       'http://169.254.169.254/latest/meta-data/',
       'http://10.1.2.3/admin',
       'http://192.168.1.10/router',
       'http://172.20.0.5/cluster',
       'http://[::1]:5432/',
+      'http://[::127.0.0.1]:8080/compat',
       'http://[::ffff:127.0.0.1]:9222/json',
+      'http://[::ffff:0:127.0.0.1]/translated',
+      'http://[64:ff9b::169.254.169.254]/nat64-metadata',
+      'http://[64:ff9b::10.0.0.5]/nat64-rfc1918',
       'http://0.0.0.0:8000/',
     ];
 
@@ -305,6 +315,205 @@ describe('@botworld/runner safe CLI execution, Ed25519 signing & opt-in CDP guar
 
     const allowed = await relay.fetchRenderedText('https://example.com/docs');
     expect(allowed).toEqual({ text: 'rendered:https://example.com/docs' });
+  });
+
+  it('always_validates_dns_resolved_ips_and_blocks_302_redirect_ssrf_even_when_cdpEvaluate_is_supplied', async () => {
+    const evaluatedUrls: string[] = [];
+    const relay = new LocalCdpRelay({
+      enableLocalCdp: true,
+      cdpEndpoint: 'http://127.0.0.1:9222',
+      dnsLookup: async (hostname) => {
+        if (hostname === 'rebind-loopback.attacker.example') {
+          return [{ address: '127.0.0.1' }];
+        }
+        if (hostname === 'rebind-nat64.attacker.example') {
+          return [{ address: '64:ff9b::a9fe:a9fe' }];
+        }
+        return [{ address: '93.184.216.34' }];
+      },
+      fetchImpl: (async (input, init) => {
+        expect(init?.redirect).toBe('manual');
+        const url = String(input);
+        if (url === 'https://public.example/jump-metadata') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'http://169.254.169.254/latest/meta-data/iam' },
+          });
+        }
+        if (url === 'https://public.example/jump-dns-rebind') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://rebind-loopback.attacker.example/pwn' },
+          });
+        }
+        if (url === 'https://public.example/safe-redirect') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://public.example/final' },
+          });
+        }
+        return new Response('<html>ok</html>', { status: 200 });
+      }) as typeof fetch,
+      cdpEvaluate: async (_endpoint, targetUrl) => {
+        evaluatedUrls.push(targetUrl);
+        return `evaluated:${targetUrl}`;
+      },
+    });
+
+    // 1. DNS-resolved private/loopback IP must be blocked even when cdpEvaluate is provided
+    await expect(
+      relay.fetchRenderedText('https://rebind-loopback.attacker.example/index.html'),
+    ).rejects.toThrow(/LOCAL_CDP_SSRF_BLOCKED/);
+
+    await expect(
+      relay.fetchRenderedText('https://rebind-nat64.attacker.example/index.html'),
+    ).rejects.toThrow(/LOCAL_CDP_SSRF_BLOCKED/);
+
+    // 2. 302 redirect to link-local metadata IP or DNS-rebound loopback host must be blocked pre-navigation
+    await expect(
+      relay.fetchRenderedText('https://public.example/jump-metadata'),
+    ).rejects.toThrow(/LOCAL_CDP_SSRF_BLOCKED/);
+
+    await expect(
+      relay.fetchRenderedText('https://public.example/jump-dns-rebind'),
+    ).rejects.toThrow(/LOCAL_CDP_SSRF_BLOCKED/);
+
+    expect(evaluatedUrls).toEqual([]);
+
+    // 3. Safe 302 redirect to a validated public destination succeeds with the resolved final URL
+    const safeOut = await relay.fetchRenderedText('https://public.example/safe-redirect');
+    expect(safeOut).toEqual({ text: 'evaluated:https://public.example/final' });
+    expect(evaluatedUrls).toEqual(['https://public.example/final']);
+
+    // 4. Even when dnsLookup is omitted and cdpEvaluate IS supplied, default dns.lookup runs unconditionally
+    const lookupSpy = vi
+      .spyOn(dns, 'lookup')
+      .mockResolvedValueOnce([{ address: '10.0.0.42', family: 4 }] as never);
+    try {
+      const defaultDnsRelay = new LocalCdpRelay({
+        enableLocalCdp: true,
+        cdpEndpoint: 'http://127.0.0.1:9222',
+        fetchImpl: (async () => new Response('ok', { status: 200 })) as typeof fetch,
+        cdpEvaluate: async (_ep, u) => `should-not-run:${u}`,
+      });
+      await expect(
+        defaultDnsRelay.fetchRenderedText('https://default-dns-check.example/'),
+      ).rejects.toThrow(/LOCAL_CDP_SSRF_BLOCKED/);
+      expect(lookupSpy).toHaveBeenCalledWith('default-dns-check.example', { all: true });
+    } finally {
+      lookupSpy.mockRestore();
+    }
+  });
+
+  it('opens_about_blank_and_enforces_CDP_Fetch_requestPaused_interception_and_Page_loadEventFired', async () => {
+    const newTabUrls: string[] = [];
+    const closedTabs: string[] = [];
+    const failedRequestReasons: string[] = [];
+    let simulateIllegalSubresource = false;
+
+    const cdpWsServer = await startRfc6455TestServer((conn) => {
+      conn.onJson((msg) => {
+        const id = msg.id as number | undefined;
+        const method = String(msg.method ?? '');
+
+        if (method === 'Page.enable' && id !== undefined) {
+          conn.sendJson({ id, result: {} });
+          return;
+        }
+        if (method === 'Fetch.enable' && id !== undefined) {
+          conn.sendJson({ id, result: {} });
+          return;
+        }
+        if (method === 'Page.navigate' && id !== undefined) {
+          const navUrl = String((msg.params as Record<string, unknown>)?.url ?? '');
+          conn.sendJson({ id, result: { frameId: 'frame-1' } });
+          // Browser intercepts main navigation request first
+          conn.sendJson({
+            method: 'Fetch.requestPaused',
+            params: {
+              requestId: 'req-main',
+              request: { url: navUrl },
+            },
+          });
+          return;
+        }
+        if (method === 'Fetch.continueRequest') {
+          const reqId = String((msg.params as Record<string, unknown>)?.requestId ?? '');
+          if (reqId === 'req-main') {
+            if (simulateIllegalSubresource) {
+              conn.sendJson({
+                method: 'Fetch.requestPaused',
+                params: {
+                  requestId: 'req-ssrf-sub',
+                  request: { url: 'http://169.254.169.254/latest/meta-data/' },
+                },
+              });
+            } else {
+              conn.sendJson({ method: 'Page.loadEventFired', params: { timestamp: 1 } });
+            }
+          }
+          return;
+        }
+        if (method === 'Fetch.failRequest') {
+          const reason = String((msg.params as Record<string, unknown>)?.errorReason ?? '');
+          failedRequestReasons.push(reason);
+          if ( id !== undefined ) {
+            conn.sendJson({ id, result: {} });
+          }
+          return;
+        }
+        if (method === 'Runtime.evaluate' && id !== undefined) {
+          conn.sendJson({
+            id,
+            result: { result: { type: 'string', value: 'Safe Rendered DOM Text' } },
+          });
+        }
+      });
+    });
+
+    const relay = new LocalCdpRelay({
+      enableLocalCdp: true,
+      cdpEndpoint: cdpWsServer.wsBaseUrl.replace(/^ws:/, 'http:'),
+      dnsLookup: async () => [{ address: '93.184.216.34' }],
+      fetchImpl: (async (input, init) => {
+        const url = String(input);
+        if (init?.redirect === 'manual') {
+          return new Response('<html>ok</html>', { status: 200 });
+        }
+        if (url.includes('/json/new?')) {
+          newTabUrls.push(url);
+          return new Response(
+            JSON.stringify({
+              id: 'tab-42',
+              webSocketDebuggerUrl: `${cdpWsServer.wsBaseUrl}/devtools/page/tab-42`,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/json/close/')) {
+          closedTabs.push(url);
+          return new Response('Target is closing', { status: 200 });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch,
+    });
+
+    try {
+      const ok = await relay.fetchRenderedText('https://example.com/landing');
+      expect(ok).toEqual({ text: 'Safe Rendered DOM Text' });
+      expect(newTabUrls[0]).toContain('/json/new?about:blank');
+      expect(closedTabs).toHaveLength(1);
+
+      // Now simulate an in-page JS redirect / subresource attempting to hit 169.254.169.254
+      simulateIllegalSubresource = true;
+      await expect(relay.fetchRenderedText('https://example.com/evil-sub')).rejects.toThrow(
+        /LOCAL_CDP_SSRF_BLOCKED/,
+      );
+      expect(failedRequestReasons).toContain('BlockedByClient');
+      expect(closedTabs).toHaveLength(2);
+    } finally {
+      await cdpWsServer.close();
+    }
   });
 
   it('generates valid Ed25519 keypairs and deterministic challenge signatures', () => {

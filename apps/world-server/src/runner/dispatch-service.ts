@@ -22,6 +22,7 @@ const BROWNOUT_BACKUP_CASCADE: readonly RunnerProvider[] = [
 ];
 
 const MAX_IDEMPOTENCY_CACHE_ENTRIES = 1_024;
+const DEFAULT_CLOUD_TIMEOUT_MS = 30_000;
 
 export interface CloudFallbackContext {
   workspaceId: string;
@@ -73,10 +74,13 @@ export class RunnerCascadeExhaustedError extends Error {
   }
 }
 
-function assertNonEmpty(value: string, fieldName: string): string {
+function assertNonEmptyNoNull(value: string, fieldName: string): string {
   const trimmed = value.trim();
   if (!trimmed) {
     throw new Error(`${fieldName} must be a non-empty string`);
+  }
+  if (trimmed.includes('\0')) {
+    throw new Error(`${fieldName} must not contain null bytes`);
   }
   return trimmed;
 }
@@ -86,8 +90,9 @@ function isCloudProvider(provider: RunnerProvider): provider is CloudFallbackPro
 }
 
 /**
- * Meters `COMPUTE_POWER` draws through `UtilityGridService` and cascades compute jobs
- * across paired local subscription CLIs (`claude_cli`, `codex_cli`, `gemini_cli`),
+ * Meters `COMPUTE_POWER` draws through `UtilityGridService`, coalesces concurrent
+ * `(workspaceId, idempotencyKey)` calls without colon delimiter collisions, and cascades
+ * compute jobs across paired local subscription CLIs (`claude_cli`, `codex_cli`, `gemini_cli`),
  * local Ollama (`ollama_local`), and cloud BYOK backups (`xai_grok`, `byok_openai`).
  */
 export class RunnerDispatchService {
@@ -97,6 +102,7 @@ export class RunnerDispatchService {
   private readonly fetchImpl: typeof fetch;
   private readonly nowMs: () => number;
   private readonly idempotencyCache = new Map<string, DispatchedComputeResult>();
+  private readonly inFlightDispatches = new Map<string, Promise<DispatchedComputeResult>>();
 
   constructor(deps: RunnerDispatchServiceDeps) {
     this.hub = deps.hub;
@@ -107,18 +113,45 @@ export class RunnerDispatchService {
   }
 
   async dispatchCompute(input: DispatchComputeInput): Promise<DispatchedComputeResult> {
-    const workspaceId = assertNonEmpty(input.workspaceId, 'workspaceId');
-    const occupantId = assertNonEmpty(input.occupantId, 'occupantId');
-    const idempotencyKey = assertNonEmpty(input.idempotencyKey, 'idempotencyKey');
+    const workspaceId = assertNonEmptyNoNull(input.workspaceId, 'workspaceId');
+    const occupantId = assertNonEmptyNoNull(input.occupantId, 'occupantId');
+    const idempotencyKey = assertNonEmptyNoNull(input.idempotencyKey, 'idempotencyKey');
     if (!input.prompt || input.prompt.length === 0) {
       throw new Error('prompt must be a non-empty string');
     }
 
-    const cacheKey = `${workspaceId}:${idempotencyKey}`;
+    const cacheKey = `${workspaceId}\0${idempotencyKey}`;
     const cached = this.idempotencyCache.get(cacheKey);
     if (cached) {
       return cached;
     }
+
+    const existingInFlight = this.inFlightDispatches.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const inFlightPromise = this.executeCascade(
+      {
+        ...input,
+        workspaceId,
+        occupantId,
+        idempotencyKey,
+      },
+      cacheKey,
+    ).finally(() => {
+      this.inFlightDispatches.delete(cacheKey);
+    });
+
+    this.inFlightDispatches.set(cacheKey, inFlightPromise);
+    return inFlightPromise;
+  }
+
+  private async executeCascade(
+    input: DispatchComputeInput,
+    cacheKey: string,
+  ): Promise<DispatchedComputeResult> {
+    const { workspaceId, occupantId, idempotencyKey } = input;
 
     const gridSnapshot = this.utilityGrid.recordDraw({
       workspaceId,
@@ -160,12 +193,17 @@ export class RunnerDispatchService {
         const jobId = `${idempotencyKey}:${provider}:${randomUUID().slice(0, 8)}`;
         const startedAtMs = this.nowMs();
         try {
-          const outputText = await this.invokeCloudProvider(provider, input.prompt, {
-            workspaceId,
-            occupantId,
-            jobId,
-            idempotencyKey,
-          });
+          const outputText = await this.invokeCloudProvider(
+            provider,
+            input.prompt,
+            {
+              workspaceId,
+              occupantId,
+              jobId,
+              idempotencyKey,
+            },
+            input.timeoutMs,
+          );
           const outcome: DispatchedComputeResult = {
             jobId,
             status: 'SUCCEEDED',
@@ -251,6 +289,7 @@ export class RunnerDispatchService {
     provider: CloudFallbackProvider,
     prompt: string,
     context: CloudFallbackContext,
+    timeoutMs?: number,
   ): Promise<string> {
     if (this.cloudFallbackHandler) {
       return this.cloudFallbackHandler(provider, prompt, context);
@@ -262,6 +301,7 @@ export class RunnerDispatchService {
         apiKey: process.env.XAI_API_KEY,
         model: process.env.XAI_MODEL ?? 'grok-3-mini',
         prompt,
+        timeoutMs,
       });
     }
 
@@ -271,6 +311,7 @@ export class RunnerDispatchService {
         apiKey: process.env.OPENAI_API_KEY,
         model: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
         prompt,
+        timeoutMs,
       });
     }
 
@@ -283,6 +324,7 @@ export class RunnerDispatchService {
     apiKey: string;
     model: string;
     prompt: string;
+    timeoutMs?: number;
   }): Promise<string> {
     const response = await this.fetchImpl(input.endpoint, {
       method: 'POST',
@@ -294,7 +336,7 @@ export class RunnerDispatchService {
         model: input.model,
         messages: [{ role: 'user', content: input.prompt }],
       }),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(input.timeoutMs ?? DEFAULT_CLOUD_TIMEOUT_MS),
     });
 
     if (!response.ok) {

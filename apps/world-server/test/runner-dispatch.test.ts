@@ -402,4 +402,274 @@ describe('RunnerSessionHub Ed25519 Pairing, Cascade Failover & Proactive Trigger
       'Unblock DLV-408',
     ]);
   });
+
+  it('coalesces_concurrent_duplicate_idempotencyKey_calls_and_prevents_colon_delimiter_collisions', async () => {
+    const hub = new RunnerSessionHub();
+    const grid = new UtilityGridService();
+    let providerInvocations = 0;
+
+    const dispatch = new RunnerDispatchService({
+      hub,
+      utilityGrid: grid,
+      cloudFallbackHandler: async (provider, prompt, ctx) => {
+        providerInvocations += 1;
+        await new Promise((r) => setTimeout(r, 40));
+        return `${provider}:${ctx.workspaceId}:${ctx.idempotencyKey}:${prompt}`;
+      },
+    });
+
+    // 1. Concurrent identical (workspaceId, idempotencyKey) calls share a single execution & meter draw
+    const concurrentResults = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        dispatch.dispatchCompute({
+          workspaceId: 'ws-coalesce',
+          occupantId: 'bot-1',
+          prompt: 'Deduplicated burst turn',
+          preferredOrder: ['xai_grok'],
+          computeUnits: 15,
+          quotaCap: 100,
+          idempotencyKey: 'idem-burst-1',
+        }),
+      ),
+    );
+
+    expect(providerInvocations).toBe(1);
+    expect(grid.getGridSnapshot('ws-coalesce', 'COMPUTE_POWER').usedUnits).toBe(15);
+    for (const res of concurrentResults) {
+      expect(res.jobId).toBe(concurrentResults[0].jobId);
+      expect(res.outputText).toBe('xai_grok:ws-coalesce:idem-burst-1:Deduplicated burst turn');
+    }
+
+    // 2. Colon-containing workspaceId and idempotencyKey pairs ("ws:a" + "b" vs "ws" + "a:b") never collide
+    const [colonLeft, colonRight] = await Promise.all([
+      dispatch.dispatchCompute({
+        workspaceId: 'ws:a',
+        occupantId: 'bot-left',
+        prompt: 'Left tenant',
+        preferredOrder: ['xai_grok'],
+        computeUnits: 10,
+        quotaCap: 100,
+        idempotencyKey: 'b',
+      }),
+      dispatch.dispatchCompute({
+        workspaceId: 'ws',
+        occupantId: 'bot-right',
+        prompt: 'Right tenant',
+        preferredOrder: ['xai_grok'],
+        computeUnits: 10,
+        quotaCap: 100,
+        idempotencyKey: 'a:b',
+      }),
+    ]);
+
+    expect(providerInvocations).toBe(3);
+    expect(colonLeft.outputText).toBe('xai_grok:ws:a:b:Left tenant');
+    expect(colonRight.outputText).toBe('xai_grok:ws:a:b:Right tenant');
+  });
+
+  it('isolates_trigger_ids_across_workspaces_and_contains_per_trigger_dispatch_failures', async () => {
+    const hub = new RunnerSessionHub();
+    const grid = new UtilityGridService();
+    let failWsA = true;
+    const executed: string[] = [];
+
+    const dispatch = new RunnerDispatchService({
+      hub,
+      utilityGrid: grid,
+      cloudFallbackHandler: async (_provider, prompt, ctx) => {
+        if (ctx.workspaceId === 'ws-a' && failWsA) {
+          throw new Error('WS_A_UPSTREAM_DOWN');
+        }
+        executed.push(`${ctx.workspaceId}:${prompt}`);
+        return `ok:${prompt}`;
+      },
+    });
+
+    const scheduler = new ProactiveBotTriggerScheduler(dispatch);
+
+    // Both ws-a and ws-b register trigger id "hourly" and "bottleneck" — neither must overwrite the other
+    scheduler.registerTrigger({
+      id: 'hourly',
+      workspaceId: 'ws-a',
+      occupantId: 'bot-a',
+      kind: 'CRON_SHIFT',
+      intervalMs: 60_000,
+      promptTemplate: 'Audit A',
+      preferredOrder: ['xai_grok'],
+    });
+    scheduler.registerTrigger({
+      id: 'hourly',
+      workspaceId: 'ws-b',
+      occupantId: 'bot-b',
+      kind: 'CRON_SHIFT',
+      intervalMs: 60_000,
+      promptTemplate: 'Audit B',
+      preferredOrder: ['xai_grok'],
+    });
+    scheduler.registerTrigger({
+      id: 'bottleneck',
+      workspaceId: 'ws-a',
+      occupantId: 'bot-a',
+      kind: 'DELIVERABLE_BOTTLENECK',
+      promptTemplate: 'Fix A {{summary}}',
+      preferredOrder: ['xai_grok'],
+    });
+
+    // Tick 1: ws-a throws RunnerCascadeExhaustedError, but ws-b MUST still succeed in the same tick!
+    const tick1Count = await scheduler.evaluateTick({
+      nowMs: 60_000,
+      eventSignal: {
+        kind: 'DELIVERABLE_BOTTLENECK',
+        workspaceId: 'ws-a',
+        dedupeKey: 'dlv-a-1',
+        summary: 'DLV-A1',
+      },
+    });
+    expect(tick1Count).toBe(1);
+    expect(executed).toEqual(['ws-b:Audit B']);
+
+    // Tick 2: ws-a recovers; neither ws-a's cron timestamp nor its event dedupeKey was burned during failure!
+    failWsA = false;
+    const tick2Count = await scheduler.evaluateTick({
+      nowMs: 65_000,
+      eventSignal: {
+        kind: 'DELIVERABLE_BOTTLENECK',
+        workspaceId: 'ws-a',
+        dedupeKey: 'dlv-a-1',
+        summary: 'DLV-A1',
+      },
+    });
+    expect(tick2Count).toBe(2);
+    expect(executed).toEqual(['ws-b:Audit B', 'ws-a:Audit A', 'ws-a:Fix A DLV-A1']);
+
+    // Workspace-scoped unregister removes only ws-a's "hourly", preserving ws-b's "hourly"
+    expect(scheduler.unregisterTrigger('hourly', 'ws-a')).toBe(true);
+    expect(await scheduler.evaluateTick({ nowMs: 130_000 })).toBe(1);
+    expect(executed).toEqual([
+      'ws-b:Audit B',
+      'ws-a:Audit A',
+      'ws-a:Fix A DLV-A1',
+      'ws-b:Audit B',
+    ]);
+  });
+
+  it('evicts_stale_active_session_on_key_rotation_or_workspace_reassignment_and_cascades_mid_job_disconnect', async () => {
+    const hub = new RunnerSessionHub();
+    const grid = new UtilityGridService();
+    const kp1 = generateKeyPairSync('ed25519');
+    const kp2 = generateKeyPairSync('ed25519');
+    const pubPem1 = kp1.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const pubPem2 = kp2.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+    hub.registerRunnerPublicKey({ runnerId: 'run-evict', workspaceId: 'ws-1', publicKeyPem: pubPem1 });
+
+    const app = Fastify({ logger: false });
+    await registerRunnerWsRoutes(app, hub);
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const wsBase = address.replace(/^http/, 'ws');
+
+    const dispatch = new RunnerDispatchService({
+      hub,
+      utilityGrid: grid,
+      cloudFallbackHandler: async (provider, prompt) => `cloud-${provider}:${prompt}`,
+    });
+
+    try {
+      // 1. Pair runner with kp1, then rotate key to kp2 -> active session & live socket are immediately evicted
+      const ws1 = new WebSocket(`${wsBase}/ws/runner?runnerId=run-evict`);
+      const ws1Closed = new Promise<number>((resolve) => {
+        ws1.addEventListener('close', (ev) => resolve(ev.code), { once: true });
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        ws1.addEventListener('message', (ev) => {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (msg.type === 'runner_challenge') {
+            const nonce = String(msg.nonce);
+            const sig = sign(null, Buffer.from(nonce, 'utf8'), kp1.privateKey).toString('base64');
+            ws1.send(
+              JSON.stringify({
+                type: 'runner_handshake',
+                runnerId: 'run-evict',
+                workspaceId: 'ws-1',
+                nonce,
+                signatureBase64: sig,
+                capabilities: ['claude_cli'],
+              }),
+            );
+          } else if (msg.type === 'runner_authenticated') {
+            resolve();
+          }
+        });
+        ws1.addEventListener('error', () => reject(new Error('ws1 error')), { once: true });
+      });
+
+      expect(hub.isRunnerConnected('run-evict')).toBe(true);
+
+      // Rotate key (and reassign workspace to ws-2): must immediately evict session and close ws1 with 4401
+      hub.registerRunnerPublicKey({
+        runnerId: 'run-evict',
+        workspaceId: 'ws-2',
+        publicKeyPem: pubPem2,
+      });
+      expect(hub.isRunnerConnected('run-evict')).toBe(false);
+      expect(await ws1Closed).toBe(4401);
+
+      // Neither ws-1 nor ws-2 routes jobs to the evicted session
+      const postRotate = await dispatch.dispatchCompute({
+        workspaceId: 'ws-1',
+        occupantId: 'bot-1',
+        prompt: 'After key rotation',
+        preferredOrder: ['claude_cli', 'xai_grok'],
+        computeUnits: 5,
+        quotaCap: 100,
+        idempotencyKey: 'post-rotate-1',
+      });
+      expect(postRotate.usedProvider).toBe('xai_grok');
+      expect(postRotate.failoverOccurred).toBe(true);
+
+      // 2. Re-pair under kp2 / ws-2, then drop WebSocket MID-JOB -> cascades cleanly to xai_grok
+      const ws2 = new WebSocket(`${wsBase}/ws/runner?runnerId=run-evict`);
+      await new Promise<void>((resolve, reject) => {
+        ws2.addEventListener('message', (ev) => {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (msg.type === 'runner_challenge') {
+            const nonce = String(msg.nonce);
+            const sig = sign(null, Buffer.from(nonce, 'utf8'), kp2.privateKey).toString('base64');
+            ws2.send(
+              JSON.stringify({
+                type: 'runner_handshake',
+                runnerId: 'run-evict',
+                workspaceId: 'ws-2',
+                nonce,
+                signatureBase64: sig,
+                capabilities: ['claude_cli', 'ollama_local'],
+              }),
+            );
+          } else if (msg.type === 'runner_authenticated') {
+            resolve();
+          } else if (msg.type === 'runner_job_request') {
+            // Simulate abrupt runner crash / TCP drop mid-job before replying
+            ws2.close();
+          }
+        });
+        ws2.addEventListener('error', () => reject(new Error('ws2 error')), { once: true });
+      });
+
+      const midJobOutcome = await dispatch.dispatchCompute({
+        workspaceId: 'ws-2',
+        occupantId: 'bot-2',
+        prompt: 'Survive mid-job runner crash',
+        preferredOrder: ['claude_cli', 'ollama_local', 'xai_grok'],
+        computeUnits: 5,
+        quotaCap: 100,
+        idempotencyKey: 'mid-job-drop-1',
+      });
+      expect(midJobOutcome.usedProvider).toBe('xai_grok');
+      expect(midJobOutcome.failoverOccurred).toBe(true);
+      expect(midJobOutcome.outputText).toBe('cloud-xai_grok:Survive mid-job runner crash');
+    } finally {
+      await app.close();
+    }
+  });
 });

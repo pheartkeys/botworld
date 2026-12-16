@@ -56,7 +56,7 @@ function extractRunnerIdFromUrl(rawUrl: string | undefined): string | null {
   try {
     const parsed = new URL(rawUrl, 'http://127.0.0.1');
     const runnerId = parsed.searchParams.get('runnerId')?.trim();
-    return runnerId && runnerId.length > 0 ? runnerId : null;
+    return runnerId && runnerId.length > 0 && !runnerId.includes('\0') ? runnerId : null;
   } catch {
     return null;
   }
@@ -64,8 +64,8 @@ function extractRunnerIdFromUrl(rawUrl: string | undefined): string | null {
 
 /**
  * Registers the `/ws/runner` Ed25519 challenge-response pairing endpoint backed by
- * `RunnerSessionHub`. Unauthenticated, invalid, or replayed handshakes are immediately
- * closed with code `4401`.
+ * `RunnerSessionHub`. Unauthenticated, invalid, replayed, or key-rotated sessions are
+ * immediately closed with code `4401`.
  */
 export async function registerRunnerWsRoutes(
   app: FastifyInstance,
@@ -87,6 +87,14 @@ export async function registerRunnerWsRoutes(
     let authenticatedRunnerId: string | null = null;
     let challengeIssued = false;
     const pendingJobs = new Map<string, PendingSocketJob>();
+
+    const abortPendingJobs = (reason: string): void => {
+      for (const [jobId, pending] of pendingJobs.entries()) {
+        clearTimeout(pending.timer);
+        pendingJobs.delete(jobId);
+        pending.reject(new Error(reason));
+      }
+    };
 
     const rejectUnauthorized = (code: string, message: string): void => {
       sendJson(socket, {
@@ -165,7 +173,7 @@ export async function registerRunnerWsRoutes(
             return;
           }
           const helloRunnerId = parsed.runnerId.trim();
-          if (!helloRunnerId) {
+          if (!helloRunnerId || helloRunnerId.includes('\0')) {
             rejectUnauthorized('INVALID_RUNNER_ID', 'runnerId must be non-empty');
             return;
           }
@@ -190,6 +198,18 @@ export async function registerRunnerWsRoutes(
         }
 
         const frame = validatedHandshake.data;
+        const handleSessionEviction = (reason: string): void => {
+          if (activeRunnerSockets.get(frame.runnerId) === socket) {
+            activeRunnerSockets.delete(frame.runnerId);
+          }
+          abortPendingJobs(reason);
+          if (reason === 'RUNNER_SESSION_SUPERSEDED') {
+            socket.close(1000, 'superseded_by_new_runner_session');
+          } else {
+            rejectUnauthorized(reason, 'Runner registration rotated or reassigned');
+          }
+        };
+
         const ok = hub.authenticateHandshake({
           runnerId: frame.runnerId,
           workspaceId: frame.workspaceId,
@@ -197,6 +217,7 @@ export async function registerRunnerWsRoutes(
           signatureBase64: frame.signatureBase64,
           capabilities: frame.capabilities,
           sendJob: sendJobOverSocket,
+          onEvict: handleSessionEviction,
         });
 
         if (!ok) {
@@ -209,12 +230,7 @@ export async function registerRunnerWsRoutes(
 
         clearTimeout(handshakeTimer);
         authenticatedRunnerId = frame.runnerId;
-
-        const previousSocket = activeRunnerSockets.get(frame.runnerId);
         activeRunnerSockets.set(frame.runnerId, socket);
-        if (previousSocket && previousSocket !== socket) {
-          previousSocket.close(1000, 'superseded_by_new_runner_session');
-        }
 
         sendJson(socket, {
           type: 'runner_authenticated',
@@ -258,19 +274,16 @@ export async function registerRunnerWsRoutes(
     socket.on('close', () => {
       clearTimeout(handshakeTimer);
 
-      for (const [jobId, pending] of pendingJobs.entries()) {
-        clearTimeout(pending.timer);
-        pendingJobs.delete(jobId);
-        pending.reject(new Error('RUNNER_DISCONNECTED'));
-      }
-
       if (
         authenticatedRunnerId !== null &&
         activeRunnerSockets.get(authenticatedRunnerId) === socket
       ) {
         activeRunnerSockets.delete(authenticatedRunnerId);
+        // Disconnect from hub BEFORE rejecting pending jobs so synchronous failover sees session removed
         hub.disconnectRunner(authenticatedRunnerId);
       }
+
+      abortPendingJobs('RUNNER_DISCONNECTED');
     });
   });
 }
