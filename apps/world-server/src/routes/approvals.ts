@@ -1,7 +1,17 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { OccupantKindSchema, type OccupantKind } from '@botworld/shared';
+import {
+  GatekeeperRepo,
+  withTenantContext,
+  type DbPool,
+} from '@botworld/db';
+import {
+  ApprovalRequestStatusSchema,
+  OccupantKindSchema,
+  type OccupantKind,
+} from '@botworld/shared';
 import { z } from 'zod';
+import type { GatekeeperService } from '../gatekeeper/gatekeeper-service.js';
 
 export type WorldServerMode = 'memory-test' | 'live';
 
@@ -527,12 +537,22 @@ export async function resolveRequestPrincipal(
 export interface RegisterApprovalRoutesDeps {
   authConfig: WorldAuthConfig;
   decisions?: Map<string, ApprovalDecisionRecord>;
+  gatekeeper?: GatekeeperService;
+  dbPool?: DbPool;
+  ensureDbMigrated?: () => Promise<void>;
 }
 
+const UUID_PARAM_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
- * Registers `POST /api/approvals/:id/decide`, strictly enforcing human-only session
- * authorization (`HTTP 403 { code: 'HUMAN_SESSION_REQUIRED' }` for missing auth, invalid
- * tokens, or any MCP/bot/agent principal).
+ * Registers `POST /api/approvals/:id/decide` (and `GET /api/approvals` when `dbPool` is attached),
+ * strictly enforcing human-only session authorization (`HTTP 403 { code: 'HUMAN_SESSION_REQUIRED' }`
+ * for missing auth, invalid tokens, or any MCP/bot/agent principal).
+ *
+ * When `gatekeeper` and `dbPool` are configured and `:id` is a persisted UUID `approval_requests`
+ * row, delegates directly to `GatekeeperService.decideHumanApproval` under `withTenantContext`
+ * while preserving 100% compatibility with ad-hoc Plan 1 deliverable approval IDs.
  */
 export async function registerApprovalRoutes(
   app: FastifyInstance,
@@ -540,6 +560,73 @@ export async function registerApprovalRoutes(
 ): Promise<void> {
   const decisions = deps.decisions ?? new Map<string, ApprovalDecisionRecord>();
   const nowMs = deps.authConfig.nowMs ?? Date.now;
+
+  if (deps.dbPool) {
+    const dbPool = deps.dbPool;
+    app.get<{ Querystring: { status?: string } }>(
+      '/api/approvals',
+      async (request, reply) => {
+        const auth = await authenticateRequest(request, deps.authConfig);
+        if (auth.status === 'anonymous') {
+          return reply.code(401).send({
+            code: 'AUTHENTICATION_REQUIRED',
+            message: 'Authenticated workspace session is required.',
+          });
+        }
+        if (auth.status === 'invalid_token') {
+          return reply.code(401).send({
+            code: 'INVALID_AUTH_TOKEN',
+            message: auth.reason,
+          });
+        }
+        const principal = auth.principal;
+        if (!principal.workspaceId) {
+          return reply.code(403).send({
+            code: 'WORKSPACE_SCOPE_REQUIRED',
+            message: 'Authenticated principal is not bound to an authorized workspace.',
+          });
+        }
+        const headerWorkspaceId = readSingleHeader(request.headers['x-workspace-id']);
+        if (headerWorkspaceId && headerWorkspaceId !== principal.workspaceId) {
+          return reply.code(403).send({
+            code: 'WORKSPACE_MISMATCH',
+            message:
+              'Header x-workspace-id does not match authenticated token workspace.',
+          });
+        }
+
+        const statusQuery = request.query?.status;
+        const parsedStatus = statusQuery
+          ? ApprovalRequestStatusSchema.safeParse(statusQuery)
+          : undefined;
+        if (parsedStatus && !parsedStatus.success) {
+          return reply.code(400).send({
+            code: 'INVALID_APPROVAL_STATUS',
+            message: 'Invalid approval status filter.',
+          });
+        }
+
+        if (deps.ensureDbMigrated) {
+          await deps.ensureDbMigrated();
+        }
+
+        const approvals = await withTenantContext(
+          dbPool,
+          {
+            workspaceId: principal.workspaceId,
+            occupantId: principal.occupantId,
+          },
+          (tx) =>
+            GatekeeperRepo.listApprovalRequests(
+              tx,
+              parsedStatus?.data ? { status: parsedStatus.data } : undefined,
+            ),
+        );
+
+        return reply.code(200).send({ approvals });
+      },
+    );
+  }
 
   app.post<{ Params: { id: string } }>(
     '/api/approvals/:id/decide',
@@ -587,6 +674,76 @@ export async function registerApprovalRoutes(
 
       const effectiveWorkspaceId = principal.workspaceId;
       const decidedAtMs = nowMs();
+
+      if (deps.gatekeeper && deps.dbPool && UUID_PARAM_RE.test(approvalId)) {
+        if (!effectiveWorkspaceId) {
+          return reply.code(403).send({
+            code: 'WORKSPACE_SCOPE_REQUIRED',
+            message:
+              'Human session must be bound to a workspace to decide Gatekeeper approval requests.',
+          });
+        }
+        if (deps.ensureDbMigrated) {
+          await deps.ensureDbMigrated();
+        }
+
+        try {
+          const delegated = await withTenantContext(
+            deps.dbPool,
+            {
+              workspaceId: effectiveWorkspaceId,
+              occupantId: principal.occupantId,
+            },
+            async (tx) => {
+              const existing = await GatekeeperRepo.getApprovalRequest(tx, approvalId);
+              const decided = await deps.gatekeeper!.decideHumanApproval(tx, {
+                approvalRequestId: approvalId,
+                humanOccupantId: principal.occupantId,
+                sessionKind: 'HUMAN_USER',
+                decision: parsedBody.data.decision,
+                nowMs: decidedAtMs,
+              });
+              return { existing, decided };
+            },
+          );
+
+          const record: ApprovalDecisionRecord = {
+            approvalId,
+            decision: parsedBody.data.decision,
+            decidedByOccupantId: principal.occupantId,
+            decidedByKind: 'HUMAN_USER',
+            workspaceId: effectiveWorkspaceId,
+            deliverableCode:
+              parsedBody.data.deliverableCode ??
+              delegated.existing?.deliverableCode ??
+              null,
+            reason: parsedBody.data.reason ?? null,
+            approvalGrantId: delegated.decided.approvalGrantId ?? null,
+            decidedAtMs,
+          };
+          decisions.set(approvalId, record);
+
+          return reply.code(200).send(record);
+        } catch (err) {
+          if (
+            err &&
+            typeof err === 'object' &&
+            'statusCode' in err &&
+            typeof (err as { statusCode: unknown }).statusCode === 'number'
+          ) {
+            const typed = err as {
+              statusCode: number;
+              code?: string;
+              message?: string;
+            };
+            return reply.code(typed.statusCode).send({
+              code: typed.code ?? 'APPROVAL_DECISION_ERROR',
+              message: typed.message ?? 'Unable to decide approval request.',
+            });
+          }
+          throw err;
+        }
+      }
 
       const approvalGrantId =
         parsedBody.data.decision === 'APPROVE'
