@@ -3,8 +3,9 @@ import {
   AvatarDepthMeshResponseSchema,
   BrandDnaExtractRequestSchema,
   BrandDnaProfileSchema,
+  CREATIVE_GRID_POSITIONS,
+  CREATIVE_MODES,
   CreativeFormatSchema,
-  CreativeGridPositionSchema,
   CreativeRenderResponseSchema,
   ResearchHarvestRequestSchema,
   ResearchHarvestResponseSchema,
@@ -15,6 +16,7 @@ import {
   type AvatarDepthMeshResponse,
   type BrandDnaExtractRequest,
   type BrandDnaProfile,
+  type CreativeGridPosition,
   type CreativeRenderRequest,
   type CreativeRenderResponse,
   type ResearchHarvestRequest,
@@ -25,6 +27,10 @@ import {
 import { z } from 'zod';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const WORKSPACE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const WorkspaceIdSchema = z
+  .string()
+  .regex(WORKSPACE_ID_RE, 'workspace_id must match ^[A-Za-z0-9_-]{1,64}$');
 
 export interface IntelMediaClientConfig {
   baseUrl: string;
@@ -37,8 +43,22 @@ export interface IntelMediaCallOptions {
   timeoutMs?: number;
 }
 
-export type IntelMediaCreativeRenderInput = Omit<CreativeRenderRequest, 'mode'> & {
+export type IntelMediaBrandDnaProfile = BrandDnaProfile & {
+  tagline?: string;
+};
+
+export type IntelMediaGridPosition =
+  | CreativeGridPosition
+  | 'middle_left'
+  | 'middle_right';
+
+export type IntelMediaCreativeRenderInput = Omit<
+  CreativeRenderRequest,
+  'mode' | 'brand_dna' | 'grid_position'
+> & {
   mode?: CreativeRenderRequest['mode'] | 'BRAND_CREATIVE';
+  brand_dna: IntelMediaBrandDnaProfile;
+  grid_position?: IntelMediaGridPosition;
   subheadline?: string;
   prompt_override?: string;
 };
@@ -66,6 +86,32 @@ export type IntelMediaAvatarDepthMeshResult = AvatarDepthMeshResponse & {
   workspace_id?: string;
 };
 
+const ExtendedBrandDnaProfileSchema = BrandDnaProfileSchema.extend({
+  tagline: z.string().optional(),
+});
+
+const ExtendedCreativeGridPositionSchema = z.enum([
+  ...CREATIVE_GRID_POSITIONS,
+  'middle_left',
+  'middle_right',
+]);
+
+const ExtendedResearchHarvestRequestSchema = ResearchHarvestRequestSchema.extend({
+  workspace_id: WorkspaceIdSchema,
+});
+
+const ExtendedBrandDnaExtractRequestSchema = BrandDnaExtractRequestSchema.extend({
+  workspace_id: WorkspaceIdSchema,
+});
+
+const ExtendedVideoClipAndScoreRequestSchema = VideoClipAndScoreRequestSchema.extend({
+  workspace_id: WorkspaceIdSchema,
+});
+
+const ExtendedAvatarDepthMeshRequestSchema = AvatarDepthMeshRequestSchema.extend({
+  workspace_id: WorkspaceIdSchema,
+});
+
 const ExtendedResearchHarvestResponseSchema = ResearchHarvestResponseSchema.extend({
   message: z.string().optional(),
   items: z.array(
@@ -76,18 +122,18 @@ const ExtendedResearchHarvestResponseSchema = ResearchHarvestResponseSchema.exte
 });
 
 const ExtendedCreativeRenderRequestSchema = z.object({
-  workspace_id: z.string().min(1),
-  mode: z.enum(['BRAND_CAMPAIGN', 'PHOTO_STUDIO', 'BRAND_CREATIVE']).optional(),
+  workspace_id: WorkspaceIdSchema,
+  mode: z.enum([...CREATIVE_MODES, 'BRAND_CREATIVE']).optional(),
   format_id: CreativeFormatSchema,
   photo_style_id: z.string().min(1).optional(),
   prefer_runner_gpu: z.boolean().optional(),
   runner_gpu_url: z.string().min(1).optional(),
-  brand_dna: BrandDnaProfileSchema,
+  brand_dna: ExtendedBrandDnaProfileSchema,
   headline: z.string().min(1),
   subheadline: z.string().min(1).optional(),
   cta: z.string().min(1).optional(),
   prompt_override: z.string().min(1).optional(),
-  grid_position: CreativeGridPositionSchema.optional(),
+  grid_position: ExtendedCreativeGridPositionSchema.optional(),
 });
 
 const ExtendedCreativeRenderResponseSchema = CreativeRenderResponseSchema.extend({
@@ -238,6 +284,21 @@ function extractWorkerErrorPayload(
   };
 }
 
+function assertMatchingResponseWorkspaceId(
+  endpoint: string,
+  expectedWorkspaceId: string,
+  actualWorkspaceId: string | undefined,
+): void {
+  if (actualWorkspaceId !== undefined && actualWorkspaceId !== expectedWorkspaceId) {
+    throw new IntelMediaClientError(
+      'CROSS_WORKSPACE_ARTIFACT_FORBIDDEN',
+      403,
+      endpoint,
+      `Intel-Media worker response workspace_id "${actualWorkspaceId}" does not match requested workspace "${expectedWorkspaceId}"`,
+    );
+  }
+}
+
 function isTimeoutOrAbortError(err: unknown): boolean {
   if (!err || typeof err !== 'object') {
     return false;
@@ -279,33 +340,45 @@ export class IntelMediaClient {
     options?: IntelMediaCallOptions,
   ): Promise<IntelMediaResearchHarvestResult> {
     const parsedReq = this.parseRequest(
-      ResearchHarvestRequestSchema,
+      ExtendedResearchHarvestRequestSchema,
       input,
       '/internal/research/harvest',
     );
-    return this.postJson(
+    const result = await this.postJson(
       '/internal/research/harvest',
       parsedReq,
       ExtendedResearchHarvestResponseSchema,
       options,
     );
+    assertMatchingResponseWorkspaceId(
+      '/internal/research/harvest',
+      parsedReq.workspace_id,
+      result.workspace_id,
+    );
+    return result;
   }
 
   async extractBrandDna(
     input: BrandDnaExtractRequest,
     options?: IntelMediaCallOptions,
-  ): Promise<BrandDnaProfile> {
+  ): Promise<IntelMediaBrandDnaProfile> {
     const parsedReq = this.parseRequest(
-      BrandDnaExtractRequestSchema,
+      ExtendedBrandDnaExtractRequestSchema,
       input,
       '/internal/brand-dna/extract',
     );
-    return this.postJson(
+    const result = await this.postJson(
       '/internal/brand-dna/extract',
       parsedReq,
-      BrandDnaProfileSchema,
+      ExtendedBrandDnaProfileSchema,
       options,
     );
+    assertMatchingResponseWorkspaceId(
+      '/internal/brand-dna/extract',
+      parsedReq.workspace_id,
+      result.workspace_id,
+    );
+    return result;
   }
 
   async renderCreative(
@@ -330,7 +403,7 @@ export class IntelMediaClient {
     options?: IntelMediaCallOptions,
   ): Promise<IntelMediaVideoClipResult> {
     const parsedReq = this.parseRequest(
-      VideoClipAndScoreRequestSchema,
+      ExtendedVideoClipAndScoreRequestSchema,
       input,
       '/internal/video/clip-and-score',
     );
@@ -347,16 +420,22 @@ export class IntelMediaClient {
     options?: IntelMediaCallOptions,
   ): Promise<IntelMediaAvatarDepthMeshResult> {
     const parsedReq = this.parseRequest(
-      AvatarDepthMeshRequestSchema,
+      ExtendedAvatarDepthMeshRequestSchema,
       input,
       '/internal/avatar/depth-mesh',
     );
-    return this.postJson(
+    const result = await this.postJson(
       '/internal/avatar/depth-mesh',
       parsedReq,
       ExtendedAvatarDepthMeshResponseSchema,
       options,
     );
+    assertMatchingResponseWorkspaceId(
+      '/internal/avatar/depth-mesh',
+      parsedReq.workspace_id,
+      result.workspace_id,
+    );
+    return result;
   }
 
   async healthCheck(
@@ -434,9 +513,10 @@ export class IntelMediaClient {
     });
     timeoutPromise.catch(() => {});
 
-    const fetchPromise = Promise.resolve().then(() =>
-      this.fetchImpl(url, {
+    const fetchAndReadPromise = Promise.resolve().then(async () => {
+      const response = await this.fetchImpl(url, {
         method,
+        redirect: 'error',
         headers: {
           accept: 'application/json',
           'x-internal-token': this.internalToken,
@@ -444,13 +524,18 @@ export class IntelMediaClient {
         },
         ...(method === 'POST' ? { body: JSON.stringify(payload) } : {}),
         signal: controller.signal,
-      }),
-    );
-    fetchPromise.catch(() => {});
+      });
+      const rawText = await response.text();
+      return { response, rawText };
+    });
+    fetchAndReadPromise.catch(() => {});
 
     let response: Response;
+    let rawText: string;
     try {
-      response = await Promise.race([fetchPromise, timeoutPromise]);
+      const result = await Promise.race([fetchAndReadPromise, timeoutPromise]);
+      response = result.response;
+      rawText = result.rawText;
     } catch (err) {
       if (err instanceof IntelMediaClientError) {
         throw err;
@@ -474,8 +559,6 @@ export class IntelMediaClient {
         clearTimeout(timer);
       }
     }
-
-    const rawText = await response.text();
     if (!response.ok) {
       const extracted = extractWorkerErrorPayload(rawText, response.status);
       throw new IntelMediaClientError(

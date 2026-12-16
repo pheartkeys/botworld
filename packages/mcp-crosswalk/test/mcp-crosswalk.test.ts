@@ -11,6 +11,7 @@ import type {
 import {
   buildCrosswalkMcpTools,
   scanPublicWriteForSecretsOrPii,
+  type AuthorizeDeliverableVisaResult,
   type McpToolDeps,
 } from '../src/index.js';
 
@@ -527,6 +528,51 @@ describe('buildCrosswalkMcpTools', () => {
     });
     expect(badArgs.isError).toBe(true);
     expect(badArgs.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const extraKeySearch = await registry.callTool('commons.search', {
+      query: 'triage',
+      extraUnexpected: true,
+    });
+    expect(extraKeySearch.isError).toBe(true);
+    expect(extraKeySearch.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const nonObjectSearch = await registry.callTool('commons.search', ['triage']);
+    expect(nonObjectSearch.isError).toBe(true);
+    expect(nonObjectSearch.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const xssPubDeps = createMemoryMcpDeps({
+      deliverable: seededDeliverable,
+      events: seededEvents,
+    }).deps;
+    const xssRegistry = buildCrosswalkMcpTools({
+      ...xssPubDeps,
+      searchCommons: async () => [
+        {
+          id: 'pub-xss',
+          authorWorkspaceId: wsId,
+          kind: 'BOT_SKILL',
+          slug: 'safe<script>alert(1)</script>-slug',
+          title: '<script>alert(1)</script>',
+          summary: '<img src=x onerror=alert(2)>',
+          artifactSpecJson: {
+            nested: ['<b>bad</b>', { note: '<script>x</script>ok', count: 3 }],
+          },
+          royaltyBps: 100,
+          footTrafficScore: 5,
+          parentPublicationIds: [],
+          createdAtMs: 3_000,
+        },
+      ],
+    });
+    const xssRes = await xssRegistry.callTool('commons.search', {});
+    expect(xssRes.isError).toBeFalsy();
+    const xssItems = xssRes.structuredContent?.publications as CommonsPublication[];
+    expect(xssItems[0]?.slug).toBe('safe -slug');
+    expect(xssItems[0]?.slug).not.toContain('<script>');
+    expect(xssItems[0]?.title).not.toContain('<script>');
+    expect(xssItems[0]?.summary).not.toContain('onerror');
+    expect(JSON.stringify(xssItems[0]?.artifactSpecJson)).not.toContain('<script>');
+    expect(JSON.stringify(xssItems[0]?.artifactSpecJson)).not.toContain('<b>');
   });
 
   it('supports_visa_aware_deliverables_inspect_and_blocks_unauthorized_visa', async () => {
@@ -548,9 +594,16 @@ describe('buildCrosswalkMcpTools', () => {
     });
 
     const authorizeDeliverableVisa = vi.fn(
-      async (input: { visaId: string; code: string; occupantId?: string }) => {
+      async (input: {
+        visaId: string;
+        code: string;
+        occupantId?: string;
+      }): Promise<AuthorizeDeliverableVisaResult> => {
         if (input.visaId === 'visa-valid-1' && input.code === 'DLV-VISA-88') {
           return { allowed: true, targetWorkspaceId: hostWsId };
+        }
+        if (input.visaId === 'visa-blank-target') {
+          return { allowed: true, targetWorkspaceId: '   ' };
         }
         return {
           allowed: false,
@@ -594,6 +647,19 @@ describe('buildCrosswalkMcpTools', () => {
     );
     expect(deniedRes.isError).toBe(true);
     expect(deniedRes.structuredContent?.code).toBe('VISA_SCOPE_DENIED');
+
+    // Allowed visa decision missing a valid non-empty targetWorkspaceId MUST fail closed without falling back to requested workspaceId
+    const blankTargetVisa = await registry.callTool(
+      'deliverables.inspect',
+      { code: 'DLV-VISA-88', visaId: 'visa-blank-target', workspaceId: hostWsId },
+      {
+        occupantId: 'visa-bot-9',
+        kind: 'VISITING_VISA_BOT',
+        workspaceId: partnerWsId,
+      },
+    );
+    expect(blankTargetVisa.isError).toBe(true);
+    expect(blankTargetVisa.structuredContent?.code).toBe('VISA_SCOPE_DENIED');
 
     // Cross-workspace inspection without visaId still fails with WORKSPACE_MISMATCH
     const noVisaCrossWs = await registry.callTool(
@@ -666,8 +732,16 @@ describe('buildCrosswalkMcpTools', () => {
       },
     );
 
+    const blockedWrites: Array<{ toolName: string; occupantId: string; reasons: string[] }> = [];
     const registry = buildCrosswalkMcpTools({
       ...deps,
+      onBlockedPublicWrite(event) {
+        blockedWrites.push({
+          toolName: event.toolName,
+          occupantId: event.occupantId,
+          reasons: event.reasons,
+        });
+      },
       presentFederationPassport,
       transferFederationDeliverable,
     });
@@ -724,7 +798,7 @@ describe('buildCrosswalkMcpTools', () => {
     expect(emptyPassportArgs.isError).toBe(true);
     expect(emptyPassportArgs.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
 
-    // PII in displayName rejected with SECRET_OR_PII_DETECTED
+    // PII in displayName rejected with SECRET_OR_PII_DETECTED and never attributed to unverified passport.occupantId
     const piiPassport = await registry.callTool('federation.present_passport', {
       passport: {
         ...validPassport,
@@ -734,6 +808,86 @@ describe('buildCrosswalkMcpTools', () => {
     });
     expect(piiPassport.isError).toBe(true);
     expect(piiPassport.structuredContent?.code).toBe('SECRET_OR_PII_DETECTED');
+    expect(blockedWrites.at(-1)?.occupantId).toBe('anonymous');
+
+    // Non-object / unwrapped / extra-key passport payloads rejected cleanly
+    const unwrappedPassport = await registry.callTool('federation.present_passport', validPassport);
+    expect(unwrappedPassport.isError).toBe(true);
+    expect(unwrappedPassport.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const extraKeyPassport = await registry.callTool('federation.present_passport', {
+      passport: validPassport,
+      extraField: 'nope',
+    });
+    expect(extraKeyPassport.isError).toBe(true);
+    expect(extraKeyPassport.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const nonObjectPassport = await registry.callTool('federation.present_passport', 'not-an-object');
+    expect(nonObjectPassport.isError).toBe(true);
+    expect(nonObjectPassport.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    // Authenticated caller cannot present another occupant's passport
+    const crossOccupantPassport = await registry.callTool(
+      'federation.present_passport',
+      { passport: { ...validPassport, nonce: 'nonce-cross-occ' } },
+      { occupantId: 'bot-impostor', workspaceId: wsId },
+    );
+    expect(crossOccupantPassport.isError).toBe(true);
+    expect(crossOccupantPassport.structuredContent?.code).toBe('UNAUTHORIZED_OCCUPANT');
+
+    // Whitespace-only or HTML displayName rejected with INVALID_TOOL_ARGUMENTS
+    const htmlPassport = await registry.callTool('federation.present_passport', {
+      passport: {
+        ...validPassport,
+        nonce: 'nonce-html-name',
+        displayName: '<img src=x onerror=alert(1)>Envoy',
+      },
+    });
+    expect(htmlPassport.isError).toBe(true);
+    expect(htmlPassport.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const whitespaceNamePassport = await registry.callTool('federation.present_passport', {
+      passport: {
+        ...validPassport,
+        nonce: 'nonce-ws-name',
+        displayName: '    ',
+      },
+    });
+    expect(whitespaceNamePassport.isError).toBe(true);
+    expect(whitespaceNamePassport.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    // PII/secrets in scopes and avatar strings are caught and logged under caller occupantId when authenticated
+    const avatarSecretPassport = await registry.callTool(
+      'federation.present_passport',
+      {
+        passport: {
+          ...validPassport,
+          nonce: 'nonce-avatar-secret',
+          avatar: {
+            kind: 'BOT_PET',
+            shape: 'blob',
+            primaryColorHex: '#38bdf8',
+            collarColorHex: '#10b981',
+            accessory: 'sk-proj-ABCDEF1234567890abcdef',
+          },
+        },
+      },
+      { occupantId: validPassport.occupantId },
+    );
+    expect(avatarSecretPassport.isError).toBe(true);
+    expect(avatarSecretPassport.structuredContent?.code).toBe('SECRET_OR_PII_DETECTED');
+    expect(blockedWrites.at(-1)?.occupantId).toBe(validPassport.occupantId);
+
+    const scopeEmailPassport = await registry.callTool('federation.present_passport', {
+      passport: {
+        ...validPassport,
+        nonce: 'nonce-scope-pii',
+        scopes: ['crosswalk:public', 'ceo@secretcorp.com'],
+      },
+    });
+    expect(scopeEmailPassport.isError).toBe(true);
+    expect(scopeEmailPassport.structuredContent?.code).toBe('SECRET_OR_PII_DETECTED');
+    expect(blockedWrites.at(-1)?.occupantId).toBe('anonymous');
 
     const manifest: DeliverableManifestV1 = {
       schema: 'DeliverableManifest@1.0',
@@ -743,12 +897,37 @@ describe('buildCrosswalkMcpTools', () => {
       signature: 'b'.repeat(64),
     };
 
-    // Unauthenticated transfer rejected
+    // Unauthenticated transfer rejected (missing workspaceId or missing/whitespace occupantId)
     const unauthTransfer = await registry.callTool('federation.transfer_deliverable', {
       manifest,
     });
     expect(unauthTransfer.isError).toBe(true);
     expect(unauthTransfer.structuredContent?.code).toBe('AUTHENTICATION_REQUIRED');
+
+    const missingOccTransfer = await registry.callTool(
+      'federation.transfer_deliverable',
+      { manifest },
+      { workspaceId: wsId, occupantId: '   ' },
+    );
+    expect(missingOccTransfer.isError).toBe(true);
+    expect(missingOccTransfer.structuredContent?.code).toBe('AUTHENTICATION_REQUIRED');
+
+    // Non-object / extra-key / whitespace targetWorkspaceId rejected cleanly
+    const extraKeyTransfer = await registry.callTool(
+      'federation.transfer_deliverable',
+      { manifest, extraKey: true },
+      { occupantId: 'bot-alpha', workspaceId: wsId },
+    );
+    expect(extraKeyTransfer.isError).toBe(true);
+    expect(extraKeyTransfer.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const blankWsTransfer = await registry.callTool(
+      'federation.transfer_deliverable',
+      { manifest, targetWorkspaceId: '   ' },
+      { occupantId: 'bot-alpha', workspaceId: wsId },
+    );
+    expect(blankWsTransfer.isError).toBe(true);
+    expect(blankWsTransfer.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
 
     // Workspace mismatch rejected
     const mismatchTransfer = await registry.callTool(

@@ -3,9 +3,9 @@ import { compileAgentOutputToA2ui } from '@botworld/a2ui';
 import { IntelMediaRepo, withTenantContext, type DbPool } from '@botworld/db';
 import {
   AvatarSourceKindSchema,
+  CREATIVE_GRID_POSITIONS,
+  CREATIVE_MODES,
   CreativeFormatSchema,
-  CreativeGridPositionSchema,
-  CreativeModeSchema,
   HexColorSchema,
   ResearchChannelSchema,
   TranscriptWordSchema,
@@ -15,8 +15,10 @@ import type { UtilityGridService } from '../civic/utility-grid.js';
 import { IllegalDeliverableTransitionError } from '../deliverables/lifecycle-service.js';
 import { IntelMediaClientError, type IntelMediaClient } from '../intel-media/client.js';
 import {
+  authorizeFoundryActionWithPool,
   FoundryPipelineError,
   type FoundryDeliverablePipeline,
+  type GatekeeperPort,
 } from '../intel-media/foundry-pipeline.js';
 import {
   authenticateRequest,
@@ -27,6 +29,7 @@ import {
 
 const DEFAULT_UTILITY_QUOTA_CAP = 10_000;
 const DELIVERABLE_CODE_RE = /^DLV-[A-Za-z0-9_-]+$/;
+const S3_ARTIFACTS_PREFIX = 's3://botworld-artifacts/';
 
 export interface RegisterIntelMediaRoutesDeps {
   authConfig: WorldAuthConfig;
@@ -34,6 +37,8 @@ export interface RegisterIntelMediaRoutesDeps {
   ensureDbMigrated: () => Promise<void>;
   intelClient: IntelMediaClient;
   pipeline: FoundryDeliverablePipeline;
+  gatekeeper?: GatekeeperPort;
+  allowedRunnerOrigins?: string[];
   utilityGrid?: UtilityGridService;
   nowMs?: () => number;
 }
@@ -52,10 +57,12 @@ const ResearchHarvestBodySchema = z.object({
   cdp_relay_url: z.string().trim().min(1).optional(),
   cdpRelayToken: z.string().trim().min(1).optional(),
   cdp_relay_token: z.string().trim().min(1).optional(),
+  approvalGrantId: z.string().trim().min(1).optional(),
 });
 
 const BrandDnaExtractBodySchema = z.object({
   url: z.string().trim().min(1),
+  approvalGrantId: z.string().trim().min(1).optional(),
 });
 
 const CreativeRenderBodySchema = z.object({
@@ -63,7 +70,7 @@ const CreativeRenderBodySchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   brandUrl: z.string().trim().min(1),
   formatId: CreativeFormatSchema,
-  mode: CreativeModeSchema.optional(),
+  mode: z.enum([...CREATIVE_MODES, 'BRAND_CREATIVE']).optional(),
   photoStyleId: z.string().trim().min(1).optional(),
   preferRunnerGpu: z.boolean().optional(),
   runnerGpuUrl: z.string().trim().min(1).optional(),
@@ -71,7 +78,9 @@ const CreativeRenderBodySchema = z.object({
   subheadline: z.string().trim().min(1).max(280).optional(),
   cta: z.string().trim().min(1).max(80).optional(),
   promptOverride: z.string().trim().min(1).max(1000).optional(),
-  gridPosition: CreativeGridPositionSchema.optional(),
+  gridPosition: z
+    .enum([...CREATIVE_GRID_POSITIONS, 'middle_left', 'middle_right'])
+    .optional(),
   approvalGrantId: z.string().trim().min(1).optional(),
 });
 
@@ -119,6 +128,102 @@ const AssetsQuerySchema = z.object({
     .optional(),
 });
 
+function normalizeAllowedOrigins(origins?: string[]): Set<string> {
+  const allowed = new Set<string>();
+  for (const raw of origins ?? []) {
+    try {
+      const parsed = new URL(raw);
+      if (
+        (parsed.protocol === 'http:' ||
+          parsed.protocol === 'https:' ||
+          parsed.protocol === 'ws:' ||
+          parsed.protocol === 'wss:') &&
+        parsed.origin !== 'null'
+      ) {
+        allowed.add(parsed.origin);
+      }
+    } catch {
+      // Ignore invalid configured origin entries
+    }
+  }
+  return allowed;
+}
+
+function assertAllowedRunnerOrigin(
+  rawUrl: string | undefined,
+  allowedOrigins: ReadonlySet<string>,
+  fieldName: string,
+): void {
+  if (!rawUrl) {
+    return;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new FoundryPipelineError(
+      'UNTRUSTED_RUNNER_RELAY_ORIGIN',
+      403,
+      `${fieldName} is not a valid runner relay URL`,
+    );
+  }
+  if (
+    (parsed.protocol !== 'http:' &&
+      parsed.protocol !== 'https:' &&
+      parsed.protocol !== 'ws:' &&
+      parsed.protocol !== 'wss:') ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.origin === 'null' ||
+    !allowedOrigins.has(parsed.origin)
+  ) {
+    throw new FoundryPipelineError(
+      'UNTRUSTED_RUNNER_RELAY_ORIGIN',
+      403,
+      `${fieldName} origin "${parsed.origin}" is not authorized in allowedRunnerOrigins`,
+    );
+  }
+}
+
+function assertWorkspaceScopedArtifactUri(
+  uri: string,
+  expectedWorkspaceId: string,
+): void {
+  if (!uri.toLowerCase().startsWith('s3://')) {
+    return;
+  }
+  if (!uri.startsWith(S3_ARTIFACTS_PREFIX)) {
+    throw new FoundryPipelineError(
+      'CROSS_WORKSPACE_ARTIFACT_FORBIDDEN',
+      403,
+      `Artifact URI must reside under s3://botworld-artifacts/${expectedWorkspaceId}/`,
+    );
+  }
+  const remainder = uri.slice(S3_ARTIFACTS_PREFIX.length);
+  const slashIdx = remainder.indexOf('/');
+  if (slashIdx <= 0 || slashIdx === remainder.length - 1) {
+    throw new FoundryPipelineError(
+      'CROSS_WORKSPACE_ARTIFACT_FORBIDDEN',
+      403,
+      `Malformed artifact URI "${uri}"`,
+    );
+  }
+  const uriWorkspace = remainder.slice(0, slashIdx);
+  const relKey = remainder.slice(slashIdx + 1);
+  if (
+    uriWorkspace !== expectedWorkspaceId ||
+    relKey.includes('\\') ||
+    relKey.startsWith('/') ||
+    relKey.split('/').some((part) => part === '' || part === '.' || part === '..')
+  ) {
+    throw new FoundryPipelineError(
+      'CROSS_WORKSPACE_ARTIFACT_FORBIDDEN',
+      403,
+      `Cross-workspace or unsafe artifact URI access denied for workspace ${expectedWorkspaceId}`,
+    );
+  }
+}
+
 async function requireWorkspacePrincipal(
   request: FastifyRequest,
   reply: FastifyReply,
@@ -160,6 +265,33 @@ async function requireWorkspacePrincipal(
     return null;
   }
 
+  const headerOccupantId = readSingleHeader(request.headers['x-occupant-id']);
+  if (headerOccupantId && headerOccupantId !== principal.occupantId) {
+    await reply.code(403).send({
+      code: 'UNAUTHORIZED_OCCUPANT',
+      message: 'Header x-occupant-id does not match authenticated occupant principal.',
+    });
+    return null;
+  }
+
+  for (const container of [request.query, request.body]) {
+    if (container && typeof container === 'object' && !Array.isArray(container)) {
+      const rec = container as Record<string, unknown>;
+      for (const candidate of [rec.workspaceId, rec.workspace_id]) {
+        if (
+          candidate !== undefined &&
+          (typeof candidate !== 'string' || candidate.trim() !== principal.workspaceId)
+        ) {
+          await reply.code(403).send({
+            code: 'WORKSPACE_MISMATCH',
+            message: 'Requested workspaceId does not match authenticated token workspace.',
+          });
+          return null;
+        }
+      }
+    }
+  }
+
   return principal as AuthorizedWorkspacePrincipal;
 }
 
@@ -186,11 +318,23 @@ function sendIntelMediaRouteError(reply: FastifyReply, err: unknown) {
       statusCode: number;
       code?: string;
       message?: string;
+      approvalRequestId?: string;
+      collarIndicator?: string;
+      a2uiEnvelopes?: unknown;
       a2uiSurface?: unknown;
     };
     return reply.code(typed.statusCode).send({
       code: typed.code ?? 'APPROVAL_REQUIRED',
       message: typed.message ?? 'Action blocked by policy gatekeeper',
+      ...(typed.approvalRequestId !== undefined
+        ? { approvalRequestId: typed.approvalRequestId }
+        : {}),
+      ...(typed.collarIndicator !== undefined
+        ? { collarIndicator: typed.collarIndicator }
+        : {}),
+      ...(typed.a2uiEnvelopes !== undefined
+        ? { a2uiEnvelopes: typed.a2uiEnvelopes }
+        : {}),
       ...(typed.a2uiSurface !== undefined ? { a2uiSurface: typed.a2uiSurface } : {}),
     });
   }
@@ -207,6 +351,7 @@ export async function registerIntelMediaRoutes(
   deps: RegisterIntelMediaRoutesDeps,
 ): Promise<void> {
   const nowMs = deps.nowMs ?? deps.authConfig.nowMs ?? Date.now;
+  const allowedRunnerOrigins = normalizeAllowedOrigins(deps.allowedRunnerOrigins);
   let videoSeq = 0;
 
   app.post('/api/intel/research/harvest', async (request, reply) => {
@@ -226,6 +371,25 @@ export async function registerIntelMediaRoutes(
     const cdpRelayToken = parsed.data.cdpRelayToken ?? parsed.data.cdp_relay_token;
 
     try {
+      assertAllowedRunnerOrigin(cdpRelayUrl, allowedRunnerOrigins, 'cdpRelayUrl');
+
+      if (deps.gatekeeper) {
+        await deps.ensureDbMigrated();
+        await authorizeFoundryActionWithPool(deps.dbPool, deps.gatekeeper, {
+          workspaceId: principal.workspaceId,
+          occupantId: principal.occupantId,
+          actorOccupantId: principal.occupantId,
+          action: 'IntelMedia.HarvestResearch',
+          actionKey: 'IntelMedia.HarvestResearch',
+          summary: `Harvest multi-source research on channel ${parsed.data.channel}`,
+          spendCredits: 1,
+          ...(parsed.data.approvalGrantId
+            ? { approvalGrantId: parsed.data.approvalGrantId }
+            : {}),
+          nowMs: nowMs(),
+        });
+      }
+
       const result = await deps.intelClient.harvestResearch({
         workspace_id: principal.workspaceId,
         channel: parsed.data.channel,
@@ -278,6 +442,23 @@ export async function registerIntelMediaRoutes(
     }
 
     try {
+      if (deps.gatekeeper) {
+        await deps.ensureDbMigrated();
+        await authorizeFoundryActionWithPool(deps.dbPool, deps.gatekeeper, {
+          workspaceId: principal.workspaceId,
+          occupantId: principal.occupantId,
+          actorOccupantId: principal.occupantId,
+          action: 'IntelMedia.ExtractBrandDna',
+          actionKey: 'IntelMedia.ExtractBrandDna',
+          summary: `Extract BrandDNA for ${parsed.data.url}`,
+          spendCredits: 1,
+          ...(parsed.data.approvalGrantId
+            ? { approvalGrantId: parsed.data.approvalGrantId }
+            : {}),
+          nowMs: nowMs(),
+        });
+      }
+
       const extracted = await deps.intelClient.extractBrandDna({
         workspace_id: principal.workspaceId,
         url: parsed.data.url,
@@ -334,45 +515,49 @@ export async function registerIntelMediaRoutes(
       });
     }
 
-    await deps.ensureDbMigrated();
     try {
-      const result = await withTenantContext(
+      assertAllowedRunnerOrigin(
+        parsed.data.runnerGpuUrl,
+        allowedRunnerOrigins,
+        'runnerGpuUrl',
+      );
+
+      await deps.ensureDbMigrated();
+      const result = await deps.pipeline.runBrandCreativeDeliverableWithPool(
         deps.dbPool,
-        { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
-        (tx) =>
-          deps.pipeline.runBrandCreativeDeliverable(tx, {
-            workspaceId: principal.workspaceId,
-            actorOccupantId: principal.occupantId,
-            deliverableCode: parsed.data.deliverableCode,
-            ...(parsed.data.title ? { title: parsed.data.title } : {}),
-            brandUrl: parsed.data.brandUrl,
-            formatId: parsed.data.formatId,
-            ...(parsed.data.mode ? { mode: parsed.data.mode } : {}),
-            ...(parsed.data.photoStyleId
-              ? { photoStyleId: parsed.data.photoStyleId }
-              : {}),
-            ...(parsed.data.preferRunnerGpu !== undefined
-              ? { preferRunnerGpu: parsed.data.preferRunnerGpu }
-              : {}),
-            ...(parsed.data.runnerGpuUrl
-              ? { runnerGpuUrl: parsed.data.runnerGpuUrl }
-              : {}),
-            headline: parsed.data.headline,
-            ...(parsed.data.subheadline
-              ? { subheadline: parsed.data.subheadline }
-              : {}),
-            ...(parsed.data.cta ? { cta: parsed.data.cta } : {}),
-            ...(parsed.data.promptOverride
-              ? { promptOverride: parsed.data.promptOverride }
-              : {}),
-            ...(parsed.data.gridPosition
-              ? { gridPosition: parsed.data.gridPosition }
-              : {}),
-            ...(parsed.data.approvalGrantId
-              ? { approvalGrantId: parsed.data.approvalGrantId }
-              : {}),
-            nowMs: nowMs(),
-          }),
+        {
+          workspaceId: principal.workspaceId,
+          actorOccupantId: principal.occupantId,
+          deliverableCode: parsed.data.deliverableCode,
+          ...(parsed.data.title ? { title: parsed.data.title } : {}),
+          brandUrl: parsed.data.brandUrl,
+          formatId: parsed.data.formatId,
+          ...(parsed.data.mode ? { mode: parsed.data.mode } : {}),
+          ...(parsed.data.photoStyleId
+            ? { photoStyleId: parsed.data.photoStyleId }
+            : {}),
+          ...(parsed.data.preferRunnerGpu !== undefined
+            ? { preferRunnerGpu: parsed.data.preferRunnerGpu }
+            : {}),
+          ...(parsed.data.runnerGpuUrl
+            ? { runnerGpuUrl: parsed.data.runnerGpuUrl }
+            : {}),
+          headline: parsed.data.headline,
+          ...(parsed.data.subheadline
+            ? { subheadline: parsed.data.subheadline }
+            : {}),
+          ...(parsed.data.cta ? { cta: parsed.data.cta } : {}),
+          ...(parsed.data.promptOverride
+            ? { promptOverride: parsed.data.promptOverride }
+            : {}),
+          ...(parsed.data.gridPosition
+            ? { gridPosition: parsed.data.gridPosition }
+            : {}),
+          ...(parsed.data.approvalGrantId
+            ? { approvalGrantId: parsed.data.approvalGrantId }
+            : {}),
+          nowMs: nowMs(),
+        },
       );
 
       return reply.code(201).send(result);
@@ -404,35 +589,33 @@ export async function registerIntelMediaRoutes(
     const deliverableCode =
       parsed.data.deliverableCode ?? `DLV-VID-${currentMs}-${++videoSeq}`;
 
-    await deps.ensureDbMigrated();
     try {
-      const result = await withTenantContext(
+      assertWorkspaceScopedArtifactUri(sourceVideoUrl, principal.workspaceId);
+
+      await deps.ensureDbMigrated();
+      const result = await deps.pipeline.runVideoClipDeliverableWithPool(
         deps.dbPool,
-        { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
-        (tx) =>
-          deps.pipeline.runVideoClipDeliverable(tx, {
-            workspaceId: principal.workspaceId,
-            actorOccupantId: principal.occupantId,
-            deliverableCode,
-            ...(parsed.data.title ? { title: parsed.data.title } : {}),
-            sourceVideoUrl,
-            ...(parsed.data.startSec !== undefined
-              ? { startSec: parsed.data.startSec }
-              : {}),
-            ...(parsed.data.endSec !== undefined
-              ? { endSec: parsed.data.endSec }
-              : {}),
-            ...(parsed.data.captionStyle
-              ? { captionStyle: parsed.data.captionStyle }
-              : {}),
-            ...(parsed.data.transcriptWords
-              ? { transcriptWords: parsed.data.transcriptWords }
-              : {}),
-            ...(parsed.data.approvalGrantId
-              ? { approvalGrantId: parsed.data.approvalGrantId }
-              : {}),
-            nowMs: currentMs,
-          }),
+        {
+          workspaceId: principal.workspaceId,
+          actorOccupantId: principal.occupantId,
+          deliverableCode,
+          ...(parsed.data.title ? { title: parsed.data.title } : {}),
+          sourceVideoUrl,
+          ...(parsed.data.startSec !== undefined
+            ? { startSec: parsed.data.startSec }
+            : {}),
+          ...(parsed.data.endSec !== undefined ? { endSec: parsed.data.endSec } : {}),
+          ...(parsed.data.captionStyle
+            ? { captionStyle: parsed.data.captionStyle }
+            : {}),
+          ...(parsed.data.transcriptWords
+            ? { transcriptWords: parsed.data.transcriptWords }
+            : {}),
+          ...(parsed.data.approvalGrantId
+            ? { approvalGrantId: parsed.data.approvalGrantId }
+            : {}),
+          nowMs: currentMs,
+        },
       );
 
       return reply.code(201).send(result);
@@ -486,43 +669,53 @@ export async function registerIntelMediaRoutes(
       });
     }
 
+    if (
+      parsed.data.occupantId !== undefined &&
+      parsed.data.occupantId !== principal.occupantId
+    ) {
+      return reply.code(403).send({
+        code: 'UNAUTHORIZED_OCCUPANT',
+        message: `Authenticated occupant "${principal.occupantId}" cannot overwrite avatar depth mesh for "${parsed.data.occupantId}".`,
+      });
+    }
+
     const sourceKind =
       parsed.data.sourceKind ?? parsed.data.source_kind ?? 'SELFIE_IMAGE';
 
-    await deps.ensureDbMigrated();
     try {
-      const result = await withTenantContext(
+      assertWorkspaceScopedArtifactUri(sourceUrl, principal.workspaceId);
+
+      await deps.ensureDbMigrated();
+      const result = await deps.pipeline.runAvatarDepthHeadBuildWithPool(
         deps.dbPool,
-        { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
-        (tx) =>
-          deps.pipeline.runAvatarDepthHeadBuild(tx, {
-            workspaceId: principal.workspaceId,
-            actorOccupantId: principal.occupantId,
-            targetOccupantId: parsed.data.occupantId ?? principal.occupantId,
-            ...(parsed.data.deliverableCode
-              ? { deliverableCode: parsed.data.deliverableCode }
-              : {}),
-            ...(parsed.data.title ? { title: parsed.data.title } : {}),
-            sourceUrl,
-            sourceKind,
-            ...(parsed.data.gridSize !== undefined
-              ? { gridSize: parsed.data.gridSize }
-              : {}),
-            ...(parsed.data.requireFaceDetection !== undefined
-              ? { requireFaceDetection: parsed.data.requireFaceDetection }
-              : {}),
-            ...(parsed.data.primaryColorHex
-              ? { primaryColorHex: parsed.data.primaryColorHex }
-              : {}),
-            ...(parsed.data.collarColorHex
-              ? { collarColorHex: parsed.data.collarColorHex }
-              : {}),
-            ...(parsed.data.accessory ? { accessory: parsed.data.accessory } : {}),
-            ...(parsed.data.approvalGrantId
-              ? { approvalGrantId: parsed.data.approvalGrantId }
-              : {}),
-            nowMs: nowMs(),
-          }),
+        {
+          workspaceId: principal.workspaceId,
+          actorOccupantId: principal.occupantId,
+          targetOccupantId: principal.occupantId,
+          ...(parsed.data.deliverableCode
+            ? { deliverableCode: parsed.data.deliverableCode }
+            : {}),
+          ...(parsed.data.title ? { title: parsed.data.title } : {}),
+          sourceUrl,
+          sourceKind,
+          ...(parsed.data.gridSize !== undefined
+            ? { gridSize: parsed.data.gridSize }
+            : {}),
+          ...(parsed.data.requireFaceDetection !== undefined
+            ? { requireFaceDetection: parsed.data.requireFaceDetection }
+            : {}),
+          ...(parsed.data.primaryColorHex
+            ? { primaryColorHex: parsed.data.primaryColorHex }
+            : {}),
+          ...(parsed.data.collarColorHex
+            ? { collarColorHex: parsed.data.collarColorHex }
+            : {}),
+          ...(parsed.data.accessory ? { accessory: parsed.data.accessory } : {}),
+          ...(parsed.data.approvalGrantId
+            ? { approvalGrantId: parsed.data.approvalGrantId }
+            : {}),
+          nowMs: nowMs(),
+        },
       );
 
       return reply.code(201).send(result);
@@ -541,7 +734,11 @@ export async function registerIntelMediaRoutes(
       { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
       (tx) => IntelMediaRepo.getAvatarDepthMesh(tx, principal.occupantId),
     );
-    if (!depthMesh) {
+    if (
+      !depthMesh ||
+      depthMesh.occupantId !== principal.occupantId ||
+      depthMesh.workspaceId !== principal.workspaceId
+    ) {
       return reply.code(404).send({
         code: 'AVATAR_DEPTH_MESH_NOT_FOUND',
         message: `Avatar depth mesh for ${principal.occupantId} was not found.`,
@@ -570,7 +767,11 @@ export async function registerIntelMediaRoutes(
         { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
         (tx) => IntelMediaRepo.getAvatarDepthMesh(tx, occupantId),
       );
-      if (!depthMesh) {
+      if (
+        !depthMesh ||
+        depthMesh.occupantId !== occupantId ||
+        depthMesh.workspaceId !== principal.workspaceId
+      ) {
         return reply.code(404).send({
           code: 'AVATAR_DEPTH_MESH_NOT_FOUND',
           message: `Avatar depth mesh for ${occupantId} was not found.`,

@@ -1,6 +1,8 @@
 import {
   buildDeliverablePassportSurface,
   compileAgentOutputToA2ui,
+  containsUnsafeMarkup,
+  sanitizeJsonValue,
   sanitizeUntrustedText,
   type A2uiEnvelope,
 } from '@botworld/a2ui';
@@ -98,12 +100,16 @@ export interface AuthorizeDeliverableVisaInput {
   nowMs: number;
 }
 
-export interface AuthorizeDeliverableVisaResult {
-  allowed: boolean;
-  targetWorkspaceId?: string;
-  code?: string;
-  reason?: string;
-}
+export type AuthorizeDeliverableVisaResult =
+  | {
+      allowed: true;
+      targetWorkspaceId: string;
+    }
+  | {
+      allowed: false;
+      code?: string;
+      reason?: string;
+    };
 
 export interface FederationAdmittedVisitorReceipt {
   admittedShardId: string;
@@ -284,22 +290,90 @@ const CivicProposeArgsSchema = z.object({
   chunkZ: z.number().int().optional(),
 });
 
-const CommonsSearchArgsSchema = z.object({
-  query: z.string().trim().min(1).max(200).optional(),
-  kind: CommonsPublicationKindSchema.optional(),
-  limit: z.number().int().min(1).max(50).default(20),
-});
+const CommonsSearchArgsSchema = z
+  .object({
+    query: z.string().trim().min(1).max(200).optional(),
+    kind: CommonsPublicationKindSchema.optional(),
+    limit: z.number().int().min(1).max(50).default(20),
+  })
+  .strict();
 
-const FederationPresentPassportOptionsSchema = z.object({
-  preferredShardId: z.string().trim().min(1).optional(),
-});
+const FederationPresentPassportArgsSchema = z
+  .object({
+    passport: z.unknown(),
+    preferredShardId: z.string().trim().min(1).optional(),
+  })
+  .strict()
+  .refine((val) => 'passport' in val && isPlainObject(val.passport), {
+    message: 'passport must be an object',
+  });
 
-const FederationTransferDeliverableOptionsSchema = z.object({
-  targetWorkspaceId: z.string().trim().min(1).optional(),
-});
+const FederationTransferDeliverableArgsSchema = z
+  .object({
+    manifest: z.unknown(),
+    targetWorkspaceId: z.string().trim().min(1).optional(),
+  })
+  .strict()
+  .refine((val) => 'manifest' in val && isPlainObject(val.manifest), {
+    message: 'manifest must be an object',
+  });
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function collectAvatarStrings(value: unknown, out: string[]): void {
+  if (typeof value === 'string') {
+    out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectAvatarStrings(item, out);
+    }
+    return;
+  }
+  if (isPlainObject(value)) {
+    for (const val of Object.values(value)) {
+      collectAvatarStrings(val, out);
+    }
+  }
+}
+
+function scanPassportPublicFields(passport: OccupantPassportV1): {
+  safe: boolean;
+  reasons: string[];
+  sanitizedText?: string;
+} {
+  const fields: string[] = [
+    passport.displayName,
+    passport.occupantId,
+    ...passport.scopes,
+  ];
+  if (passport.avatar !== undefined) {
+    collectAvatarStrings(passport.avatar, fields);
+  }
+  const reasons = new Set<string>();
+  let firstSanitizedText: string | undefined;
+  for (const field of fields) {
+    const scan = scanPublicWriteForSecretsOrPii(field);
+    if (!scan.safe) {
+      for (const reason of scan.reasons) {
+        reasons.add(reason);
+      }
+      firstSanitizedText ??= scan.sanitizedText;
+    }
+  }
+  if (reasons.size > 0) {
+    return {
+      safe: false,
+      reasons: Array.from(reasons),
+      ...(firstSanitizedText !== undefined
+        ? { sanitizedText: firstSanitizedText }
+        : {}),
+    };
+  }
+  return { safe: true, reasons: [] };
 }
 
 function mapDomainErrorResult(err: unknown): McpToolCallResult | null {
@@ -748,16 +822,17 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
               });
             }
 
-            workspaceId =
-              visaDecision.targetWorkspaceId ??
-              parsed.data.workspaceId ??
-              caller.workspaceId;
-            if (!workspaceId) {
-              return formatErrorResult('AUTHENTICATION_REQUIRED', {
+            const authorizedWorkspaceId =
+              typeof visaDecision.targetWorkspaceId === 'string'
+                ? visaDecision.targetWorkspaceId.trim()
+                : '';
+            if (!authorizedWorkspaceId) {
+              return formatErrorResult('VISA_SCOPE_DENIED', {
                 message:
-                  'Unable to resolve authorized workspace scope for deliverables.inspect.',
+                  'Work visa authorization did not specify an authorized targetWorkspaceId.',
               });
             }
+            workspaceId = authorizedWorkspaceId;
             if (
               parsed.data.workspaceId !== undefined &&
               parsed.data.workspaceId !== workspaceId
@@ -884,6 +959,11 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
               message: `Unknown MCP tool: ${name}`,
             });
           }
+          if (!isPlainObject(normalizedArgs)) {
+            return formatErrorResult('INVALID_TOOL_ARGUMENTS', {
+              message: 'commons.search arguments must be a JSON object',
+            });
+          }
           const parsed = CommonsSearchArgsSchema.safeParse(normalizedArgs);
           if (!parsed.success) {
             return formatErrorResult('INVALID_TOOL_ARGUMENTS', {
@@ -899,11 +979,18 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
             workspaceId: caller?.workspaceId,
           });
 
-          const sanitizedPublications = results.map((pub) => ({
-            ...pub,
-            title: sanitizeUntrustedText(pub.title) || pub.slug,
-            summary: sanitizeUntrustedText(pub.summary) || pub.slug,
-          }));
+          const sanitizedPublications = results.map((pub) => {
+            const safeSlug = sanitizeUntrustedText(pub.slug) || 'commons-publication';
+            return {
+              ...pub,
+              slug: safeSlug,
+              title: sanitizeUntrustedText(pub.title) || safeSlug,
+              summary: sanitizeUntrustedText(pub.summary) || safeSlug,
+              ...(pub.artifactSpecJson !== undefined
+                ? { artifactSpecJson: sanitizeJsonValue(pub.artifactSpecJson) }
+                : {}),
+            };
+          });
 
           return formatOkResult({
             count: sanitizedPublications.length,
@@ -919,18 +1006,21 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
               message: `Unknown MCP tool: ${name}`,
             });
           }
-          const rawObj = isPlainObject(normalizedArgs) ? normalizedArgs : {};
-          const parsedOpts = FederationPresentPassportOptionsSchema.safeParse({
-            preferredShardId: rawObj.preferredShardId,
-          });
-          if (!parsedOpts.success) {
+          if (!isPlainObject(rawArgs)) {
             return formatErrorResult('INVALID_TOOL_ARGUMENTS', {
-              message: parsedOpts.error.issues.map((i) => i.message).join('; '),
+              message: 'federation.present_passport arguments must be a JSON object',
+            });
+          }
+          const parsedArgs = FederationPresentPassportArgsSchema.safeParse(rawArgs);
+          if (!parsedArgs.success) {
+            return formatErrorResult('INVALID_TOOL_ARGUMENTS', {
+              message: parsedArgs.error.issues.map((i) => i.message).join('; '),
             });
           }
 
-          const candidatePassport = 'passport' in rawObj ? rawObj.passport : rawObj;
-          const parsedPassport = OccupantPassportV1Schema.safeParse(candidatePassport);
+          const parsedPassport = OccupantPassportV1Schema.safeParse(
+            parsedArgs.data.passport,
+          );
           if (!parsedPassport.success) {
             const sigIssue = parsedPassport.error.issues.every((i) =>
               i.path.includes('signature'),
@@ -943,29 +1033,51 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
             );
           }
 
-          const nameScan = scanPublicWriteForSecretsOrPii(
-            parsedPassport.data.displayName,
-          );
-          if (!nameScan.safe) {
+          const passportOccupantId = parsedPassport.data.occupantId.trim();
+          const trimmedDisplayName = parsedPassport.data.displayName.trim();
+          if (
+            !passportOccupantId ||
+            !trimmedDisplayName ||
+            containsUnsafeMarkup(parsedPassport.data.displayName)
+          ) {
+            return formatErrorResult('INVALID_TOOL_ARGUMENTS', {
+              message:
+                'Federation passport requires non-empty occupantId and HTML-free non-empty displayName.',
+            });
+          }
+
+          const callerOccupantId = caller?.occupantId?.trim();
+          if (callerOccupantId && callerOccupantId !== passportOccupantId) {
+            return formatErrorResult('UNAUTHORIZED_OCCUPANT', {
+              message: `Authenticated caller "${callerOccupantId}" cannot present passport for occupant "${passportOccupantId}".`,
+            });
+          }
+
+          const scan = scanPassportPublicFields(parsedPassport.data);
+          if (!scan.safe) {
             await deps.onBlockedPublicWrite?.({
               toolName: 'federation.present_passport',
-              occupantId: parsedPassport.data.occupantId,
-              workspaceId: caller?.workspaceId,
-              reasons: nameScan.reasons,
+              occupantId: callerOccupantId || 'anonymous',
+              ...(caller?.workspaceId?.trim()
+                ? { workspaceId: caller.workspaceId.trim() }
+                : {}),
+              reasons: scan.reasons,
             });
             return formatErrorResult('SECRET_OR_PII_DETECTED', {
               message:
-                'Federation passport rejected because secrets or PII were detected in displayName.',
-              reasons: nameScan.reasons,
-              sanitizedText: nameScan.sanitizedText,
+                'Federation passport rejected because secrets or PII were detected.',
+              reasons: scan.reasons,
+              ...(scan.sanitizedText !== undefined
+                ? { sanitizedText: scan.sanitizedText }
+                : {}),
             });
           }
 
           try {
             const admitted = await deps.presentFederationPassport({
               passport: parsedPassport.data,
-              ...(parsedOpts.data.preferredShardId
-                ? { preferredShardId: parsedOpts.data.preferredShardId }
+              ...(parsedArgs.data.preferredShardId
+                ? { preferredShardId: parsedArgs.data.preferredShardId }
                 : {}),
               caller,
               nowMs: nowMs(),
@@ -988,19 +1100,30 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
               message: `Unknown MCP tool: ${name}`,
             });
           }
-          const rawObj = isPlainObject(normalizedArgs) ? normalizedArgs : {};
-          const parsedOpts = FederationTransferDeliverableOptionsSchema.safeParse({
-            targetWorkspaceId: rawObj.targetWorkspaceId,
-          });
-          if (!parsedOpts.success) {
+          if (!isPlainObject(rawArgs)) {
             return formatErrorResult('INVALID_TOOL_ARGUMENTS', {
-              message: parsedOpts.error.issues.map((i) => i.message).join('; '),
+              message: 'federation.transfer_deliverable arguments must be a JSON object',
+            });
+          }
+          const parsedArgs = FederationTransferDeliverableArgsSchema.safeParse(rawArgs);
+          if (!parsedArgs.success) {
+            return formatErrorResult('INVALID_TOOL_ARGUMENTS', {
+              message: parsedArgs.error.issues.map((i) => i.message).join('; '),
             });
           }
 
-          const candidateManifest = 'manifest' in rawObj ? rawObj.manifest : rawObj;
-          const parsedManifest =
-            DeliverableManifestV1Schema.safeParse(candidateManifest);
+          const callerWorkspaceId = caller?.workspaceId?.trim();
+          const callerOccupantId = caller?.occupantId?.trim();
+          if (!callerWorkspaceId || !callerOccupantId) {
+            return formatErrorResult('AUTHENTICATION_REQUIRED', {
+              message:
+                'federation.transfer_deliverable requires an authenticated workspace- and occupant-scoped principal.',
+            });
+          }
+
+          const parsedManifest = DeliverableManifestV1Schema.safeParse(
+            parsedArgs.data.manifest,
+          );
           if (!parsedManifest.success) {
             const sigIssue = parsedManifest.error.issues.every((i) =>
               i.path.includes('signature'),
@@ -1013,16 +1136,9 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
             );
           }
 
-          if (!caller?.workspaceId) {
-            return formatErrorResult('AUTHENTICATION_REQUIRED', {
-              message:
-                'federation.transfer_deliverable requires an authenticated workspace-scoped principal.',
-            });
-          }
-
           if (
-            parsedOpts.data.targetWorkspaceId !== undefined &&
-            parsedOpts.data.targetWorkspaceId !== caller.workspaceId
+            parsedArgs.data.targetWorkspaceId !== undefined &&
+            parsedArgs.data.targetWorkspaceId !== callerWorkspaceId
           ) {
             return formatErrorResult('WORKSPACE_MISMATCH', {
               message:
@@ -1033,8 +1149,8 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
           try {
             const transferred = await deps.transferFederationDeliverable({
               manifest: parsedManifest.data,
-              targetWorkspaceId: caller.workspaceId,
-              occupantId: caller.occupantId,
+              targetWorkspaceId: callerWorkspaceId,
+              occupantId: callerOccupantId,
               nowMs: nowMs(),
             });
 
