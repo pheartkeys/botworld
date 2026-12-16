@@ -406,7 +406,7 @@ export const LedgerRepo = {
           updated_at_ms
         )
         VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $10)
-        ON CONFLICT (idempotency_key) DO NOTHING
+        ON CONFLICT (payer_workspace_id, idempotency_key) DO NOTHING
         RETURNING
           id,
           payer_workspace_id,
@@ -440,7 +440,11 @@ export const LedgerRepo = {
       return mapEscrowHoldRow(inserted);
     }
 
-    const existing = await this.getEscrowHoldByIdempotencyKey(tx, input.idempotencyKey);
+    const existing = await this.getEscrowHoldByIdempotencyKey(
+      tx,
+      input.idempotencyKey,
+      input.payerWorkspaceId,
+    );
     if (!existing) {
       throw new Error(`Escrow hold idempotency conflict for ${input.idempotencyKey}`);
     }
@@ -476,6 +480,7 @@ export const LedgerRepo = {
   async getEscrowHoldByIdempotencyKey(
     tx: DbClient,
     idempotencyKey: string,
+    payerWorkspaceId?: string,
   ): Promise<EscrowHoldRecord | null> {
     const res = await tx.query<EscrowHoldRow>(
       `
@@ -494,9 +499,11 @@ export const LedgerRepo = {
           updated_at_ms
         FROM escrow_holds
         WHERE idempotency_key = $1
+          AND ($2::uuid IS NULL OR payer_workspace_id = $2::uuid)
+        ORDER BY created_at_ms DESC
         LIMIT 1
       `,
-      [idempotencyKey],
+      [idempotencyKey, payerWorkspaceId ?? null],
     );
     const row = res.rows[0];
     return row ? mapEscrowHoldRow(row) : null;
@@ -515,6 +522,7 @@ export const LedgerRepo = {
           external_reference_id = COALESCE($3, external_reference_id),
           updated_at_ms = $4
         WHERE id = $1::uuid
+          AND status = 'HELD'
         RETURNING
           id,
           payer_workspace_id,
@@ -571,31 +579,20 @@ export const LedgerRepo = {
     const provider = normalized.provider ?? 'stripe_connect';
     const receivedAtMs = normalized.receivedAtMs ?? normalized.nowMs ?? Date.now();
 
-    const res = await tx.query<{ event_id: string }>(
+    const res = await tx.query<{ inserted: boolean }>(
       `
-        INSERT INTO processed_webhook_events (
-          provider,
-          event_id,
-          event_type,
-          workspace_id,
-          payload_json,
-          received_at_ms
-        )
-        VALUES ($1, $2, $3, $4::uuid, $5::jsonb, $6)
-        ON CONFLICT (provider, event_id) DO NOTHING
-        RETURNING event_id
+        SELECT record_processed_webhook_event($1, $2, $3::uuid, $4::jsonb, $5) AS inserted
       `,
       [
         provider,
         normalized.eventId,
-        normalized.eventType ?? null,
         normalized.workspaceId ?? null,
         JSON.stringify(normalized.payloadJson ?? {}),
         receivedAtMs,
       ],
     );
 
-    const inserted = res.rows.length > 0;
+    const inserted = Boolean(res.rows[0]?.inserted);
     return {
       processed: inserted,
       inserted,

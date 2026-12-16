@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS social_campaigns (
   scheduled_at_ms BIGINT NOT NULL CHECK (scheduled_at_ms >= 0),
   auto_repost_policy_json JSONB,
   deliverable_id UUID REFERENCES deliverables (id) ON DELETE SET NULL,
-  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0)
+  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
+  UNIQUE (id, workspace_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_social_campaigns_workspace_sched
@@ -39,7 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_social_campaigns_workspace_sched
 CREATE TABLE IF NOT EXISTS social_post_variants (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id UUID NOT NULL,
-  campaign_id UUID NOT NULL REFERENCES social_campaigns (id) ON DELETE CASCADE,
+  campaign_id UUID NOT NULL,
   platform TEXT NOT NULL CHECK (
     platform IN ('x', 'bluesky', 'linkedin', 'instagram', 'threads', 'discord')
   ),
@@ -52,7 +53,9 @@ CREATE TABLE IF NOT EXISTS social_post_variants (
   engagement_score DOUBLE PRECISION,
   engagement_metrics_json JSONB,
   published_at_ms BIGINT CHECK (published_at_ms IS NULL OR published_at_ms >= 0),
-  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0)
+  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
+  FOREIGN KEY (campaign_id, workspace_id)
+    REFERENCES social_campaigns (id, workspace_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_social_post_variants_campaign
@@ -73,7 +76,9 @@ CREATE TABLE IF NOT EXISTS unified_inbox_messages (
   body TEXT NOT NULL,
   linked_opportunity_id UUID,
   created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
-  UNIQUE (workspace_id, platform, external_message_id)
+  UNIQUE (workspace_id, platform, external_message_id),
+  FOREIGN KEY (linked_opportunity_id, workspace_id)
+    REFERENCES crm_opportunities (id, workspace_id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_unified_inbox_workspace_thread
@@ -197,7 +202,7 @@ CREATE POLICY social_connections_tenant_isolation ON social_connections
   USING (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''))
   WITH CHECK (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''));
 
--- 2. social_campaigns (owner workspace OR treaty-shared deliverable campaign)
+-- 2. social_campaigns (owner workspace OR treaty-shared deliverable campaign; deliverable_id ownership checked on write)
 ALTER TABLE social_campaigns ENABLE ROW LEVEL SECURITY;
 ALTER TABLE social_campaigns FORCE ROW LEVEL SECURITY;
 
@@ -226,13 +231,25 @@ CREATE POLICY social_campaigns_select_owner_or_treaty ON social_campaigns
 DROP POLICY IF EXISTS social_campaigns_owner_write ON social_campaigns;
 CREATE POLICY social_campaigns_owner_write ON social_campaigns
   FOR INSERT TO botworld_app
-  WITH CHECK (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''));
+  WITH CHECK (
+    workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+    AND (
+      deliverable_id IS NULL
+      OR deliverable_owner_workspace_id(social_campaigns.deliverable_id) = social_campaigns.workspace_id
+    )
+  );
 
 DROP POLICY IF EXISTS social_campaigns_owner_update ON social_campaigns;
 CREATE POLICY social_campaigns_owner_update ON social_campaigns
   FOR UPDATE TO botworld_app
   USING (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''))
-  WITH CHECK (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''));
+  WITH CHECK (
+    workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+    AND (
+      deliverable_id IS NULL
+      OR deliverable_owner_workspace_id(social_campaigns.deliverable_id) = social_campaigns.workspace_id
+    )
+  );
 
 DROP POLICY IF EXISTS social_campaigns_owner_delete ON social_campaigns;
 CREATE POLICY social_campaigns_owner_delete ON social_campaigns
@@ -289,7 +306,7 @@ CREATE POLICY paid_ad_proposals_tenant_isolation ON paid_ad_proposals
   USING (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''))
   WITH CHECK (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''));
 
--- 8. bml_campaign_runs (owner workspace OR ACTIVE collaboration_treaties partner)
+-- 8. bml_campaign_runs (owner workspace OR ACTIVE collaboration_treaties partner; treaty/deliverable ownership verified on write)
 ALTER TABLE bml_campaign_runs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bml_campaign_runs FORCE ROW LEVEL SECURITY;
 
@@ -320,25 +337,102 @@ CREATE POLICY bml_campaign_runs_select_owner_or_treaty ON bml_campaign_runs
 DROP POLICY IF EXISTS bml_campaign_runs_owner_insert ON bml_campaign_runs;
 CREATE POLICY bml_campaign_runs_owner_insert ON bml_campaign_runs
   FOR INSERT TO botworld_app
-  WITH CHECK (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''));
+  WITH CHECK (
+    workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+    AND (
+      deliverable_id IS NULL
+      OR deliverable_owner_workspace_id(bml_campaign_runs.deliverable_id) = bml_campaign_runs.workspace_id
+      OR EXISTS (
+        SELECT 1
+        FROM treaty_shared_deliverables tsd
+        JOIN collaboration_treaties ct ON ct.id = tsd.treaty_id
+        WHERE tsd.deliverable_id = bml_campaign_runs.deliverable_id
+          AND tsd.shared_by_workspace_id = deliverable_owner_workspace_id(bml_campaign_runs.deliverable_id)
+          AND ct.status = 'ACTIVE'
+          AND (
+            ct.host_workspace_id = bml_campaign_runs.workspace_id
+            OR ct.partner_workspace_id = bml_campaign_runs.workspace_id
+          )
+      )
+    )
+    AND (
+      treaty_id IS NULL
+      OR EXISTS (
+        SELECT 1
+        FROM collaboration_treaties ct
+        WHERE ct.id = bml_campaign_runs.treaty_id
+          AND ct.status = 'ACTIVE'
+          AND (
+            ct.host_workspace_id = bml_campaign_runs.workspace_id
+            OR ct.partner_workspace_id = bml_campaign_runs.workspace_id
+          )
+          AND (
+            bml_campaign_runs.partner_workspace_id IS NULL
+            OR ct.host_workspace_id = bml_campaign_runs.partner_workspace_id
+            OR ct.partner_workspace_id = bml_campaign_runs.partner_workspace_id
+          )
+      )
+    )
+  );
 
 DROP POLICY IF EXISTS bml_campaign_runs_owner_update ON bml_campaign_runs;
 CREATE POLICY bml_campaign_runs_owner_update ON bml_campaign_runs
   FOR UPDATE TO botworld_app
   USING (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''))
-  WITH CHECK (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''));
+  WITH CHECK (
+    workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+    AND (
+      deliverable_id IS NULL
+      OR deliverable_owner_workspace_id(bml_campaign_runs.deliverable_id) = bml_campaign_runs.workspace_id
+      OR EXISTS (
+        SELECT 1
+        FROM treaty_shared_deliverables tsd
+        JOIN collaboration_treaties ct ON ct.id = tsd.treaty_id
+        WHERE tsd.deliverable_id = bml_campaign_runs.deliverable_id
+          AND tsd.shared_by_workspace_id = deliverable_owner_workspace_id(bml_campaign_runs.deliverable_id)
+          AND ct.status = 'ACTIVE'
+          AND (
+            ct.host_workspace_id = bml_campaign_runs.workspace_id
+            OR ct.partner_workspace_id = bml_campaign_runs.workspace_id
+          )
+      )
+    )
+    AND (
+      treaty_id IS NULL
+      OR EXISTS (
+        SELECT 1
+        FROM collaboration_treaties ct
+        WHERE ct.id = bml_campaign_runs.treaty_id
+          AND ct.status = 'ACTIVE'
+          AND (
+            ct.host_workspace_id = bml_campaign_runs.workspace_id
+            OR ct.partner_workspace_id = bml_campaign_runs.workspace_id
+          )
+          AND (
+            bml_campaign_runs.partner_workspace_id IS NULL
+            OR ct.host_workspace_id = bml_campaign_runs.partner_workspace_id
+            OR ct.partner_workspace_id = bml_campaign_runs.partner_workspace_id
+          )
+      )
+    )
+  );
 
 DROP POLICY IF EXISTS bml_campaign_runs_owner_delete ON bml_campaign_runs;
 CREATE POLICY bml_campaign_runs_owner_delete ON bml_campaign_runs
   FOR DELETE TO botworld_app
   USING (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''));
 
--- 9. federation_passport_nonces
+-- 9. federation_passport_nonces (SELECT and INSERT only; NO UPDATE or DELETE to prevent replay erasure)
 ALTER TABLE federation_passport_nonces ENABLE ROW LEVEL SECURITY;
 ALTER TABLE federation_passport_nonces FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS federation_passport_nonces_tenant_isolation ON federation_passport_nonces;
-CREATE POLICY federation_passport_nonces_tenant_isolation ON federation_passport_nonces
-  FOR ALL TO botworld_app
-  USING (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''))
+DROP POLICY IF EXISTS federation_passport_nonces_tenant_select ON federation_passport_nonces;
+CREATE POLICY federation_passport_nonces_tenant_select ON federation_passport_nonces
+  FOR SELECT TO botworld_app
+  USING (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''));
+
+DROP POLICY IF EXISTS federation_passport_nonces_tenant_insert ON federation_passport_nonces;
+CREATE POLICY federation_passport_nonces_tenant_insert ON federation_passport_nonces
+  FOR INSERT TO botworld_app
   WITH CHECK (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''));

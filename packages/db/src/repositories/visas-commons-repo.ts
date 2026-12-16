@@ -243,6 +243,8 @@ export const VisasCommonsRepo = {
     maybeNowMs?: number,
   ): Promise<BotWorkVisa> {
     const visaId = typeof visaIdOrInput === 'string' ? visaIdOrInput : visaIdOrInput.visaId;
+    const hostWorkspaceId =
+      typeof visaIdOrInput === 'string' ? null : (visaIdOrInput.hostWorkspaceId ?? null);
     const revokedAtMs =
       typeof visaIdOrInput === 'string'
         ? (maybeNowMs ?? Date.now())
@@ -255,6 +257,8 @@ export const VisasCommonsRepo = {
           status = 'REVOKED',
           revoked_at_ms = $2
         WHERE id = $1::uuid
+          AND status <> 'REVOKED'
+          AND host_workspace_id = COALESCE($3::uuid, NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
         RETURNING
           id,
           treaty_id,
@@ -268,7 +272,7 @@ export const VisasCommonsRepo = {
           expires_at_ms,
           revoked_at_ms
       `,
-      [visaId, revokedAtMs],
+      [visaId, revokedAtMs, hostWorkspaceId],
     );
 
     const row = res.rows[0];

@@ -255,6 +255,33 @@ describe('Plans 4 & 5 PostgreSQL FORCE RLS for Intel-Media, Social, Verified Out
     expect(replayedSameWs).toBe(false);
     expect(replayedOtherWs).toBe(false);
 
+    // [IMPORTANT 5] Tenants cannot DELETE or UPDATE consumed federation_passport_nonces to erase replay protection
+    await withTenantContext(pool, { workspaceId: wsA }, async (tx) => {
+      const delNonce = await tx.query(
+        `DELETE FROM federation_passport_nonces WHERE nonce = 'nonce-fed-001' RETURNING nonce`,
+      );
+      expect(delNonce.rows).toHaveLength(0);
+      const updNonce = await tx.query(
+        `UPDATE federation_passport_nonces SET nonce = 'nonce-mutated' WHERE nonce = 'nonce-fed-001' RETURNING nonce`,
+      );
+      expect(updNonce.rows).toHaveLength(0);
+    });
+
+    // [CRITICAL 2] Outsider cannot attach wsA's campaign_id to social_post_variants or wsA's unshared deliverable_id/treaty_id to social_campaigns/bml_campaign_runs
+    const wsACampaignId = await withTenantContext(pool, { workspaceId: wsA }, async (tx) => {
+      const camps = await SocialOutboundRepo.listCampaigns(tx);
+      return camps[0]!.id;
+    });
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        tx.query(
+          `INSERT INTO social_post_variants (workspace_id, campaign_id, platform, text, status, created_at_ms)
+           VALUES ($1::uuid, $2::uuid, 'x', 'Hijack variant', 'SCHEDULED', 1000)`,
+          [wsB, wsACampaignId],
+        ),
+      ),
+    ).rejects.toThrow();
+
     // Treaty-permeable Inter-Company JV BML campaign run visibility (visible during ACTIVE treaty, revoked after)
     const treaty = await withTenantContext(pool, { workspaceId: wsA }, async (tx) => {
       const dlv = await DeliverablesRepo.insertDeliverable(tx, {
@@ -301,6 +328,18 @@ describe('Plans 4 & 5 PostgreSQL FORCE RLS for Intel-Media, Social, Verified Out
       SocialOutboundRepo.listBmlCampaignRuns(tx),
     );
     expect(partnerAfterRevoke).toEqual([]);
+
+    // [CRITICAL 2] Outsider cannot attach wsA's treaty_id to a BML run
+    await expect(
+      withTenantContext(pool, { workspaceId: wsOutsider }, (tx) =>
+        SocialOutboundRepo.insertBmlCampaignRun(tx, {
+          workspaceId: wsOutsider,
+          treatyId: treaty.id,
+          v1DeliverableCode: 'DLV-ROGUE-1',
+          blueprintId: 'bp-rogue',
+        }),
+      ),
+    ).rejects.toThrow();
   });
 
   it('verifies every Wave 2 tenant/civic table in pg_class has both ENABLE and FORCE ROW LEVEL SECURITY active', async () => {
@@ -373,6 +412,30 @@ describe('Plans 4 & 5 PostgreSQL FORCE RLS for Intel-Media, Social, Verified Out
     for (const row of res.rows) {
       expect(row.relrowsecurity, `${row.relname} must ENABLE ROW LEVEL SECURITY`).toBe(true);
       expect(row.relforcerowsecurity, `${row.relname} must FORCE ROW LEVEL SECURITY`).toBe(true);
+    }
+
+    // [CRITICAL 4] Every Wave 2 SECURITY DEFINER function pins search_path = public, pg_temp
+    const definerFns = [
+      'ledger_ensure_accounts',
+      'ledger_post_balanced_journal',
+      'record_processed_webhook_event',
+      'increment_commons_foot_traffic',
+      'commons_publication_author_workspace_id',
+    ];
+    const fnRes = await pool.query<{ proname: string; prosecdef: boolean; proconfig: string[] | null }>(
+      `
+        SELECT p.proname, p.prosecdef, p.proconfig
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public'
+          AND p.proname = ANY($1::text[])
+      `,
+      [definerFns],
+    );
+    expect(fnRes.rows).toHaveLength(definerFns.length);
+    for (const fn of fnRes.rows) {
+      expect(fn.prosecdef).toBe(true);
+      expect(fn.proconfig?.join(',')).toContain('search_path=public, pg_temp');
     }
   });
 });

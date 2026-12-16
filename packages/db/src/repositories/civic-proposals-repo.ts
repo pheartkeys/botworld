@@ -240,7 +240,7 @@ export const CivicProposalsRepo = {
           $5,
           $6
         )
-        ON CONFLICT (proposal_id, voter_occupant_id)
+        ON CONFLICT (proposal_id, voter_workspace_id, voter_occupant_id)
         DO UPDATE SET
           choice = EXCLUDED.choice,
           created_at_ms = EXCLUDED.created_at_ms

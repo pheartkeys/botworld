@@ -288,6 +288,8 @@ export const TreatiesRepo = {
           $5
         FROM collaboration_treaties ct
         WHERE ct.id = $1::uuid
+          AND ct.host_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+          AND ct.status = 'ACTIVE'
         ON CONFLICT (treaty_id)
         DO UPDATE SET
           chunk_x = EXCLUDED.chunk_x,

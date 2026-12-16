@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS flow_blueprints (
   ),
   created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
   updated_at_ms BIGINT NOT NULL CHECK (updated_at_ms >= 0),
-  UNIQUE (workspace_id, slug, semver)
+  UNIQUE (workspace_id, slug, semver),
+  UNIQUE (id, workspace_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_flow_blueprints_workspace_domain
@@ -31,14 +32,17 @@ CREATE INDEX IF NOT EXISTS idx_flow_blueprints_workspace_domain
 CREATE TABLE IF NOT EXISTS flow_variants (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id UUID NOT NULL,
-  blueprint_id UUID NOT NULL REFERENCES flow_blueprints (id) ON DELETE CASCADE,
+  blueprint_id UUID NOT NULL,
   name TEXT NOT NULL,
   nodes_override_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   edges_override_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   traffic_weight_bps INTEGER NOT NULL CHECK (
     traffic_weight_bps >= 0 AND traffic_weight_bps <= 10000
   ),
-  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0)
+  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
+  UNIQUE (id, workspace_id),
+  FOREIGN KEY (blueprint_id, workspace_id)
+    REFERENCES flow_blueprints (id, workspace_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_flow_variants_blueprint_id ON flow_variants (blueprint_id);
@@ -46,8 +50,8 @@ CREATE INDEX IF NOT EXISTS idx_flow_variants_blueprint_id ON flow_variants (blue
 CREATE TABLE IF NOT EXISTS flow_runs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id UUID NOT NULL,
-  blueprint_id UUID NOT NULL REFERENCES flow_blueprints (id) ON DELETE CASCADE,
-  variant_id UUID NOT NULL REFERENCES flow_variants (id) ON DELETE CASCADE,
+  blueprint_id UUID NOT NULL,
+  variant_id UUID NOT NULL,
   subject_key TEXT NOT NULL,
   actor_occupant_id TEXT NOT NULL,
   cycle_time_ms BIGINT NOT NULL DEFAULT 0 CHECK (cycle_time_ms >= 0),
@@ -59,7 +63,11 @@ CREATE TABLE IF NOT EXISTS flow_runs (
   deliverable_code TEXT CHECK (
     deliverable_code IS NULL OR deliverable_code ~ '^DLV-[A-Za-z0-9_-]+$'
   ),
-  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0)
+  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
+  FOREIGN KEY (blueprint_id, workspace_id)
+    REFERENCES flow_blueprints (id, workspace_id) ON DELETE CASCADE,
+  FOREIGN KEY (variant_id, workspace_id)
+    REFERENCES flow_variants (id, workspace_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_flow_runs_blueprint_variant
@@ -68,7 +76,7 @@ CREATE INDEX IF NOT EXISTS idx_flow_runs_blueprint_variant
 CREATE TABLE IF NOT EXISTS boulevard_showrooms (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id UUID NOT NULL,
-  blueprint_id UUID NOT NULL REFERENCES flow_blueprints (id) ON DELETE CASCADE,
+  blueprint_id UUID NOT NULL,
   commons_publication_id TEXT,
   slug TEXT NOT NULL UNIQUE,
   domain TEXT NOT NULL CHECK (
@@ -82,7 +90,9 @@ CREATE TABLE IF NOT EXISTS boulevard_showrooms (
     status IN ('DRAFT', 'PUBLISHED', 'ARCHIVED')
   ),
   created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
-  updated_at_ms BIGINT NOT NULL CHECK (updated_at_ms >= 0)
+  updated_at_ms BIGINT NOT NULL CHECK (updated_at_ms >= 0),
+  FOREIGN KEY (blueprint_id, workspace_id)
+    REFERENCES flow_blueprints (id, workspace_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_boulevard_showrooms_status_domain
@@ -103,11 +113,14 @@ CREATE TABLE IF NOT EXISTS byok_stripe_configs (
 CREATE TABLE IF NOT EXISTS checkout_offers (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id UUID NOT NULL,
-  blueprint_id UUID NOT NULL REFERENCES flow_blueprints (id) ON DELETE CASCADE,
+  blueprint_id UUID NOT NULL,
   title TEXT NOT NULL,
   currency TEXT NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
   price_cents BIGINT NOT NULL CHECK (price_cents >= 0),
-  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0)
+  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
+  UNIQUE (id, workspace_id),
+  FOREIGN KEY (blueprint_id, workspace_id)
+    REFERENCES flow_blueprints (id, workspace_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_checkout_offers_blueprint_id ON checkout_offers (blueprint_id);
@@ -115,11 +128,13 @@ CREATE INDEX IF NOT EXISTS idx_checkout_offers_blueprint_id ON checkout_offers (
 CREATE TABLE IF NOT EXISTS checkout_order_bumps (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id UUID NOT NULL,
-  offer_id UUID NOT NULL REFERENCES checkout_offers (id) ON DELETE CASCADE,
+  offer_id UUID NOT NULL,
   title TEXT NOT NULL,
   currency TEXT NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
   price_cents BIGINT NOT NULL CHECK (price_cents >= 0),
-  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0)
+  created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
+  FOREIGN KEY (offer_id, workspace_id)
+    REFERENCES checkout_offers (id, workspace_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_checkout_order_bumps_offer_id ON checkout_order_bumps (offer_id);
@@ -146,9 +161,9 @@ CREATE TABLE IF NOT EXISTS checkout_coupons (
 CREATE TABLE IF NOT EXISTS checkout_orders (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id UUID NOT NULL,
-  blueprint_id UUID NOT NULL REFERENCES flow_blueprints (id) ON DELETE RESTRICT,
-  variant_id UUID NOT NULL REFERENCES flow_variants (id) ON DELETE RESTRICT,
-  offer_id UUID NOT NULL REFERENCES checkout_offers (id) ON DELETE RESTRICT,
+  blueprint_id UUID NOT NULL,
+  variant_id UUID NOT NULL,
+  offer_id UUID NOT NULL,
   customer_email TEXT NOT NULL,
   total_cents BIGINT NOT NULL CHECK (total_cents >= 0),
   currency TEXT NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
@@ -159,7 +174,14 @@ CREATE TABLE IF NOT EXISTS checkout_orders (
   idempotency_key TEXT NOT NULL,
   created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
   updated_at_ms BIGINT NOT NULL CHECK (updated_at_ms >= 0),
-  UNIQUE (workspace_id, idempotency_key)
+  UNIQUE (workspace_id, idempotency_key),
+  UNIQUE (id, workspace_id),
+  FOREIGN KEY (blueprint_id, workspace_id)
+    REFERENCES flow_blueprints (id, workspace_id) ON DELETE RESTRICT,
+  FOREIGN KEY (variant_id, workspace_id)
+    REFERENCES flow_variants (id, workspace_id) ON DELETE RESTRICT,
+  FOREIGN KEY (offer_id, workspace_id)
+    REFERENCES checkout_offers (id, workspace_id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_checkout_orders_workspace_status
@@ -176,13 +198,14 @@ CREATE TABLE IF NOT EXISTS crm_contacts (
   display_name TEXT NOT NULL,
   created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
   updated_at_ms BIGINT NOT NULL CHECK (updated_at_ms >= 0),
-  UNIQUE (workspace_id, email)
+  UNIQUE (workspace_id, email),
+  UNIQUE (id, workspace_id)
 );
 
 CREATE TABLE IF NOT EXISTS crm_opportunities (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id UUID NOT NULL,
-  contact_id UUID NOT NULL REFERENCES crm_contacts (id) ON DELETE CASCADE,
+  contact_id UUID NOT NULL,
   title TEXT NOT NULL,
   stage TEXT NOT NULL CHECK (
     stage IN (
@@ -204,7 +227,16 @@ CREATE TABLE IF NOT EXISTS crm_opportunities (
   version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
   created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
   updated_at_ms BIGINT NOT NULL CHECK (updated_at_ms >= 0),
-  UNIQUE (workspace_id, source_order_id)
+  UNIQUE (workspace_id, source_order_id),
+  UNIQUE (id, workspace_id),
+  FOREIGN KEY (contact_id, workspace_id)
+    REFERENCES crm_contacts (id, workspace_id) ON DELETE CASCADE,
+  FOREIGN KEY (blueprint_id, workspace_id)
+    REFERENCES flow_blueprints (id, workspace_id) ON DELETE RESTRICT,
+  FOREIGN KEY (variant_id, workspace_id)
+    REFERENCES flow_variants (id, workspace_id) ON DELETE RESTRICT,
+  FOREIGN KEY (source_order_id, workspace_id)
+    REFERENCES checkout_orders (id, workspace_id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_crm_opportunities_workspace_stage

@@ -157,6 +157,47 @@ describe('Plan 3 PostgreSQL FORCE RLS for FlowBlueprints, Showrooms, BYOK Stripe
         }),
       ),
     ).rejects.toThrow();
+
+    // [CRITICAL 2] Composite (parent_id, workspace_id) FKs prevent wsB from attaching wsA's blueprintId or variantId even on a brand-new slug/variant/run/offer
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        FlowsRepo.insertVariant(tx, {
+          workspaceId: wsB,
+          blueprintId: bp.id,
+          name: 'Cross-Tenant Hijack Variant',
+          nodesOverride: [],
+          edgesOverride: [],
+          trafficWeightBps: 5_000,
+        }),
+      ),
+    ).rejects.toThrow();
+
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        FlowsRepo.upsertBoulevardShowroom(tx, {
+          workspaceId: wsB,
+          blueprintId: bp.id,
+          slug: 'brand-new-stolen-bp-showroom',
+          domain: 'OPERATIONAL_PROCESS',
+          title: 'Stolen Blueprint Showroom',
+          parcelCode: 'BLVD-99',
+          hireEscrowCredits: 10,
+          publicSnapshotJson: {},
+        }),
+      ),
+    ).rejects.toThrow();
+
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        CheckoutRepo.insertOffer(tx, {
+          workspaceId: wsB,
+          blueprintId: bp.id,
+          title: 'Stolen Blueprint Offer',
+          currency: 'USD',
+          priceCents: 1_000,
+        }),
+      ),
+    ).rejects.toThrow();
   });
 
   it('enforces tenant FORCE RLS on BYOK checkout offers, bumps, coupons, orders, and versioned CRM opportunities', async () => {

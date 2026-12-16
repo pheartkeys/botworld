@@ -100,6 +100,51 @@ describe('Plan 2 PostgreSQL FORCE RLS for Gatekeeper, Double-Entry Ledger, Escro
     );
     expect(revoked.status).toBe('REVOKED');
     expect(revoked.revokedAtMs).toBe(5_000);
+
+    // [IMPORTANT 2] Even host workspace CANNOT un-revoke a REVOKED visa or mutate bot_occupant_id
+    await withTenantContext(pool, { workspaceId: wsHost }, async (tx) => {
+      const unrevokeRes = await tx
+        .query(`UPDATE bot_work_visas SET status = 'ACTIVE' WHERE id = $1::uuid RETURNING id`, [
+          visa.id,
+        ])
+        .catch(() => ({ rows: [] }));
+      expect(unrevokeRes.rows).toHaveLength(0);
+    });
+
+    // [CRITICAL 2] Outsider cannot attach wsHost's treaty_id to an embassy or visa; PROPOSED treaty cannot allocate an embassy
+    const proposedTreaty = await withTenantContext(pool, { workspaceId: wsHost }, (tx) =>
+      TreatiesRepo.createJointVentureTreaty(tx, {
+        hostWorkspaceId: wsHost,
+        partnerWorkspaceId: wsPartner,
+        embassyName: 'Unaccepted Proposed Treaty',
+        status: 'PROPOSED',
+      }),
+    );
+    await expect(
+      withTenantContext(pool, { workspaceId: wsHost }, (tx) =>
+        TreatiesRepo.allocateEmbassyPlot(tx, {
+          treatyId: proposedTreaty.id,
+          chunkX: 9,
+          chunkZ: 9,
+          parcelCode: 'JV-PROPOSED-ILLEGAL',
+        }),
+      ),
+    ).rejects.toThrow();
+
+    await expect(
+      withTenantContext(pool, { workspaceId: wsHost }, (tx) =>
+        VisasCommonsRepo.insertWorkVisa(tx, {
+          treatyId: proposedTreaty.id,
+          hostWorkspaceId: wsHost,
+          homeWorkspaceId: wsOutsider, // mismatched treaty partner + PROPOSED status
+          botOccupantId: 'bot-rogue',
+          allowedActions: ['deliverables.advance'],
+          allowedDeliverableCodes: ['DLV-200'],
+          issuedAtMs: 2_000,
+          expiresAtMs: 62_000,
+        }),
+      ),
+    ).rejects.toThrow();
   });
 
   it('isolates private workspace ledger accounts while allowing cross-workspace escrow & royalty settlements and bilateral escrow inspection', async () => {
@@ -254,6 +299,7 @@ describe('Plan 2 PostgreSQL FORCE RLS for Gatekeeper, Double-Entry Ledger, Escro
       LedgerRepo.recordProcessedWebhookEvent(tx, {
         eventId: 'evt_connect_1',
         provider: 'stripe_connect',
+        payloadJson: { secretPayload: 'do-not-leak' },
         receivedAtMs: 5_000,
       }),
     );
@@ -267,14 +313,117 @@ describe('Plan 2 PostgreSQL FORCE RLS for Gatekeeper, Double-Entry Ledger, Escro
     expect(firstEvt.processed).toBe(true);
     expect(replayEvt.processed).toBe(false);
 
-    // Payee-initiated bilateral bounty settlement (Plan 2 Task 8 pattern: current_workspace_id = wsRemixer)
+    // [CRITICAL 3] Platform webhook payload_json (workspace_id IS NULL) is invisible to tenants & public SELECT and cannot be deleted
+    await withTenantContext(pool, { workspaceId: wsHost }, async (tx) => {
+      const leakedPlatformEvents = await tx.query(
+        `SELECT event_id, payload_json FROM processed_webhook_events WHERE event_id = 'evt_connect_1'`,
+      );
+      expect(leakedPlatformEvents.rows).toHaveLength(0);
+
+      const delAttempt = await tx.query(
+        `DELETE FROM processed_webhook_events WHERE event_id = 'evt_connect_1' RETURNING event_id`,
+      );
+      expect(delAttempt.rows).toHaveLength(0);
+
+      // Tenant records its own BYOK webhook event; cannot delete it to force replay
+      const tenantEvt = await LedgerRepo.recordProcessedWebhookEvent(tx, {
+        eventId: 'evt_byok_host_1',
+        provider: 'byok_stripe',
+        workspaceId: wsHost,
+        receivedAtMs: 5_100,
+      });
+      expect(tenantEvt.processed).toBe(true);
+      const delOwnEvt = await tx.query(
+        `DELETE FROM processed_webhook_events WHERE event_id = 'evt_byok_host_1' RETURNING event_id`,
+      );
+      expect(delOwnEvt.rows).toHaveLength(0);
+    });
+
+    // Payee-initiated bilateral bounty settlement:
+    // wsClient mints & holds escrow in wsClient context; wsRemixer settles HELD escrow in wsRemixer context
     const wsClient = '19191111-1111-4111-8111-111111111111';
     const wsRemixer = '19192222-2222-4222-8222-222222222222';
     const wsOrigin = '19193333-3333-4333-8333-333333333333';
 
+    // [CRITICAL 1] wsRemixer CANNOT mint credits into wsClient:AVAILABLE, CANNOT debit SYSTEM:PLATFORM_FEES,
+    // CANNOT freeze wsHost:AVAILABLE -> wsHost:ESCROW_HELD, and CANNOT insert escrow_holds with payer = wsClient!
     await withTenantContext(pool, { workspaceId: wsRemixer }, async (tx) => {
+      await expect(
+        LedgerRepo.insertBalancedJournal(tx, {
+          idempotencyKey: 'illegal-cross-mint',
+          memo: 'Mint to other workspace',
+          postings: [
+            { accountKey: 'SYSTEM:SYSTEM_ISSUANCE', direction: 'DEBIT', amountUnits: 500 },
+            { accountKey: `${wsClient}:AVAILABLE`, direction: 'CREDIT', amountUnits: 500 },
+          ],
+          nowMs: 5_900,
+        }),
+      ).rejects.toThrow(/UNAUTHORIZED_LEDGER_DEBIT/);
+
+      await expect(
+        LedgerRepo.insertBalancedJournal(tx, {
+          idempotencyKey: 'illegal-platform-fee-debit',
+          memo: 'Drain platform fees',
+          postings: [
+            { accountKey: 'SYSTEM:PLATFORM_FEES', direction: 'DEBIT', amountUnits: 50 },
+            { accountKey: `${wsRemixer}:AVAILABLE`, direction: 'CREDIT', amountUnits: 50 },
+          ],
+          nowMs: 5_910,
+        }),
+      ).rejects.toThrow(/UNAUTHORIZED_LEDGER_DEBIT/);
+
+      await expect(
+        LedgerRepo.insertBalancedJournal(tx, {
+          idempotencyKey: 'illegal-cross-tenant-freeze',
+          memo: 'Freeze wsHost funds into escrow without authorization',
+          postings: [
+            { accountKey: `${wsHost}:AVAILABLE`, direction: 'DEBIT', amountUnits: 100 },
+            { accountKey: `${wsHost}:ESCROW_HELD`, direction: 'CREDIT', amountUnits: 100 },
+          ],
+          nowMs: 5_920,
+        }),
+      ).rejects.toThrow(/UNAUTHORIZED_LEDGER_DEBIT/);
+
+      await expect(
+        LedgerRepo.insertEscrowHold(tx, {
+          payerWorkspaceId: wsClient,
+          payeeWorkspaceId: wsRemixer,
+          rail: 'WORKSPACE_CREDITS',
+          amountUnits: 1_000,
+          idempotencyKey: 'forged-payer-hold',
+          nowMs: 5_930,
+        }),
+      ).rejects.toThrow();
+    });
+
+    // [CRITICAL 4] Even if a session creates shadowing tables in pg_temp before switching to botworld_app,
+    // SET search_path = public, pg_temp + zero temp-table usage prevents pg_temp hijacking!
+    const rawConn = await pool.connect();
+    try {
+      await rawConn.query('BEGIN');
+      await rawConn.query(`CREATE TEMP TABLE ledger_accounts (evil INT) ON COMMIT DROP`);
+      await rawConn.query(`CREATE TEMP TABLE _tmp_journal_lines (evil INT) ON COMMIT DROP`);
+      await rawConn.query('SET LOCAL ROLE botworld_app');
+      await rawConn.query(`SELECT set_config('app.current_workspace_id', $1, true)`, [wsClient]);
+      await LedgerRepo.insertBalancedJournal(rawConn, {
+        idempotencyKey: 'pg-temp-shadow-proof',
+        memo: 'Immune to pg_temp shadowing',
+        postings: [
+          { accountKey: 'SYSTEM:SYSTEM_ISSUANCE', direction: 'DEBIT', amountUnits: 10 },
+          { accountKey: `${wsClient}:AVAILABLE`, direction: 'CREDIT', amountUnits: 10 },
+        ],
+        nowMs: 5_950,
+      });
+      await rawConn.query('ROLLBACK');
+    } finally {
+      rawConn.release();
+    }
+
+    // Legitimate payer wsClient mints & places 1_000 credits into ESCROW_HELD + inserts escrow_holds
+    const bountyHold = await withTenantContext(pool, { workspaceId: wsClient }, async (tx) => {
+      // [IMPORTANT 1] Reusing an idempotencyKey ('shared-tenant-idem-1') across two different tenants never collides
       await LedgerRepo.insertBalancedJournal(tx, {
-        idempotencyKey: 'mint-client-bounty',
+        idempotencyKey: 'shared-tenant-idem-1',
         memo: 'Seed client credits',
         postings: [
           { accountKey: 'SYSTEM:SYSTEM_ISSUANCE', direction: 'DEBIT', amountUnits: 2_000 },
@@ -293,14 +442,62 @@ describe('Plan 2 PostgreSQL FORCE RLS for Gatekeeper, Double-Entry Ledger, Escro
         nowMs: 6_100,
       });
 
-      const bountyHold = await LedgerRepo.insertEscrowHold(tx, {
+      return LedgerRepo.insertEscrowHold(tx, {
         payerWorkspaceId: wsClient,
         payeeWorkspaceId: wsRemixer,
         rail: 'WORKSPACE_CREDITS',
         amountUnits: 1_000,
-        idempotencyKey: 'hold-commons-bounty-1',
+        idempotencyKey: 'shared-escrow-idem-1',
         nowMs: 6_100,
       });
+    });
+
+    // Separate tenant wsHost can independently use 'shared-tenant-idem-1' and 'shared-escrow-idem-1'
+    await withTenantContext(pool, { workspaceId: wsHost }, async (tx) => {
+      const separateJournal = await LedgerRepo.insertBalancedJournal(tx, {
+        idempotencyKey: 'shared-tenant-idem-1',
+        memo: 'Independent wsHost mint',
+        postings: [
+          { accountKey: 'SYSTEM:SYSTEM_ISSUANCE', direction: 'DEBIT', amountUnits: 50 },
+          { accountKey: `${wsHost}:AVAILABLE`, direction: 'CREDIT', amountUnits: 50 },
+        ],
+        nowMs: 6_150,
+      });
+      expect(separateJournal.totalUnits).toBe(50);
+
+      const separateHold = await LedgerRepo.insertEscrowHold(tx, {
+        payerWorkspaceId: wsHost,
+        payeeWorkspaceId: wsPartner,
+        rail: 'WORKSPACE_CREDITS',
+        amountUnits: 50,
+        idempotencyKey: 'shared-escrow-idem-1',
+        nowMs: 6_150,
+      });
+      expect(separateHold.id).not.toBe(bountyHold.id);
+    });
+
+    // [CRITICAL 1] Payee CANNOT mutate amount_units or payer_workspace_id on escrow_holds
+    await expect(
+      withTenantContext(pool, { workspaceId: wsRemixer }, (tx) =>
+        tx.query(`UPDATE escrow_holds SET amount_units = 2000 WHERE id = $1::uuid`, [
+          bountyHold.id,
+        ]),
+      ),
+    ).rejects.toThrow();
+
+    await withTenantContext(pool, { workspaceId: wsRemixer }, async (tx) => {
+      // [CRITICAL 1] Payee CANNOT debit more than eh.amount_units (1_000) from wsClient:ESCROW_HELD
+      await expect(
+        LedgerRepo.insertBalancedJournal(tx, {
+          idempotencyKey: 'over-debit-escrow',
+          memo: 'Try to take 1001 from 1000 hold',
+          postings: [
+            { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'DEBIT', amountUnits: 1_001 },
+            { accountKey: `${wsRemixer}:AVAILABLE`, direction: 'CREDIT', amountUnits: 1_001 },
+          ],
+          nowMs: 6_400,
+        }),
+      ).rejects.toThrow(/UNAUTHORIZED_LEDGER_DEBIT/);
 
       await LedgerRepo.insertBalancedJournal(tx, {
         idempotencyKey: 'settle-commons-bounty-1',
@@ -326,15 +523,48 @@ describe('Plan 2 PostgreSQL FORCE RLS for Gatekeeper, Double-Entry Ledger, Escro
       });
       expect(dupJournal.totalUnits).toBe(1_000);
 
+      // Even BEFORE updateEscrowHoldStatus runs, settled_journal_id prevents a second distinct journal from double-dipping!
+      await expect(
+        LedgerRepo.insertBalancedJournal(tx, {
+          idempotencyKey: 'double-dip-before-status-flip',
+          memo: 'Attempt second debit with fresh idempotencyKey before RELEASED flip',
+          postings: [
+            { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'DEBIT', amountUnits: 100 },
+            { accountKey: `${wsRemixer}:AVAILABLE`, direction: 'CREDIT', amountUnits: 100 },
+          ],
+          nowMs: 6_650,
+        }),
+      ).rejects.toThrow(/UNAUTHORIZED_LEDGER_DEBIT/);
+
       await LedgerRepo.updateEscrowHoldStatus(tx, {
         id: bountyHold.id,
         status: 'RELEASED',
         nowMs: 6_500,
       });
 
+      // [CRITICAL 1] Terminal RELEASED escrow_holds row cannot be updated again or re-debited
+      await expect(
+        LedgerRepo.updateEscrowHoldStatus(tx, {
+          id: bountyHold.id,
+          status: 'REFUNDED',
+          nowMs: 6_700,
+        }),
+      ).rejects.toThrow();
+
+      await expect(
+        LedgerRepo.insertBalancedJournal(tx, {
+          idempotencyKey: 'double-release-escrow',
+          memo: 'Attempt second debit after hold is RELEASED',
+          postings: [
+            { accountKey: `${wsClient}:ESCROW_HELD`, direction: 'DEBIT', amountUnits: 100 },
+            { accountKey: `${wsRemixer}:AVAILABLE`, direction: 'CREDIT', amountUnits: 100 },
+          ],
+          nowMs: 6_800,
+        }),
+      ).rejects.toThrow(/UNAUTHORIZED_LEDGER_DEBIT/);
+
       const remixerAvail = await LedgerRepo.getAccountBalanceUnits(tx, wsRemixer, 'AVAILABLE');
       expect(remixerAvail).toBe(900);
-      // Even though wsRemixer settled the escrow, wsRemixer still cannot read wsClient's private wallet balance!
       const leakedClientAvail = await LedgerRepo.getAccountBalanceUnits(tx, wsClient, 'AVAILABLE');
       expect(leakedClientAvail).toBe(0);
     });
@@ -460,7 +690,48 @@ describe('Plan 2 PostgreSQL FORCE RLS for Gatekeeper, Double-Entry Ledger, Escro
     );
     expect(updatedRoot?.footTrafficScore).toBe(5);
 
+    // [IMPORTANT 4] Foot traffic delta > 50 or <= 0 is rejected; royalty_bps & author_workspace_id & direct foot_traffic_score UPDATE are immutable
+    await expect(
+      withTenantContext(pool, { workspaceId: wsPartner }, (tx) =>
+        VisasCommonsRepo.incrementFootTrafficScore(tx, rootPub.id, 51),
+      ),
+    ).rejects.toThrow(/INVALID_FOOT_TRAFFIC_DELTA/);
+
+    await expect(
+      withTenantContext(pool, { workspaceId: wsAuthor }, (tx) =>
+        tx.query(`UPDATE commons_publications SET royalty_bps = 4500 WHERE id = $1::uuid`, [
+          rootPub.id,
+        ]),
+      ),
+    ).rejects.toThrow();
+
+    await expect(
+      withTenantContext(pool, { workspaceId: wsAuthor }, (tx) =>
+        tx.query(
+          `UPDATE commons_publications SET foot_traffic_score = 999999 WHERE id = $1::uuid`,
+          [rootPub.id],
+        ),
+      ),
+    ).rejects.toThrow();
+
+    // [IMPORTANT 3] Proposer cannot insert an already-PASSED proposal
+    await expect(
+      withTenantContext(pool, { workspaceId: wsHost }, (tx) =>
+        CivicProposalsRepo.insertProposal(tx, {
+          proposerOccupantId: 'bot-arch-1',
+          proposerKind: 'WORKSPACE_BOT',
+          proposerWorkspaceId: wsHost,
+          category: 'AMENITY_UPGRADE',
+          title: 'Illegal Self-Passed Proposal',
+          description: 'Should fail WITH CHECK',
+          status: 'PASSED',
+          createdAtMs: 4_900,
+        }),
+      ),
+    ).rejects.toThrow();
+
     // City Hall proposal & workspace-capped bot votes
+    let proposalId = '';
     await withTenantContext(pool, { workspaceId: wsHost }, async (tx) => {
       const proposal = await CivicProposalsRepo.insertProposal(tx, {
         proposerOccupantId: 'bot-arch-1',
@@ -472,6 +743,7 @@ describe('Plan 2 PostgreSQL FORCE RLS for Gatekeeper, Double-Entry Ledger, Escro
         createdAtMs: 5_000,
       });
       expect(() => CivicProposalSchema.parse(proposal)).not.toThrow();
+      proposalId = proposal.id;
 
       for (let i = 1; i <= 6; i++) {
         await CivicProposalsRepo.upsertVote(tx, {
@@ -488,6 +760,30 @@ describe('Plan 2 PostgreSQL FORCE RLS for Gatekeeper, Double-Entry Ledger, Escro
       expect(tally.botWeightedVotesFor).toBe(1);
       expect(tally.humanVotesFor).toBe(0);
       expect(tally.quorumMet).toBe(false);
+    });
+
+    // [IMPORTANT 3] Proposer cannot unilaterally transition status to PASSED or EXECUTED without quorum
+    await expect(
+      withTenantContext(pool, { workspaceId: wsHost }, (tx) =>
+        CivicProposalsRepo.updateProposalStatus(tx, {
+          proposalId,
+          status: 'PASSED',
+        }),
+      ),
+    ).rejects.toThrow(/CIVIC_QUORUM_REQUIRED/);
+
+    // [IMPORTANT 3] Another workspace using the exact same local occupant ID ('sybil-bot-1') does not collide
+    await withTenantContext(pool, { workspaceId: wsPartner }, async (tx) => {
+      await CivicProposalsRepo.upsertVote(tx, {
+        proposalId,
+        voterOccupantId: 'sybil-bot-1',
+        voterKind: 'WORKSPACE_BOT',
+        voterWorkspaceId: wsPartner,
+        choice: 'FOR',
+        createdAtMs: 5_100,
+      });
+      const tally = await CivicProposalsRepo.tallyProposalVotes(tx, proposalId);
+      expect(tally.botWeightedVotesFor).toBe(2);
     });
   });
 });
