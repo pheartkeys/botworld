@@ -78,6 +78,7 @@ const ValidateOutboundBodySchema = z.object({
   recipientEmail: z.string().min(1),
   subject: z.string(),
   body: z.string(),
+  htmlBody: z.string().optional(),
   verificationStatus: z
     .enum([
       'VALID',
@@ -290,6 +291,7 @@ export async function registerOutboundRoutes(
       recipientEmail: parsed.data.recipientEmail,
       subject: parsed.data.subject,
       body: parsed.data.body,
+      htmlBody: parsed.data.htmlBody,
       verificationStatus: parsed.data.verificationStatus,
       hasUnsubscribeFooter: parsed.data.hasUnsubscribeFooter,
       dncDomains: parsed.data.dncDomains,
@@ -347,8 +349,11 @@ export async function registerOutboundRoutes(
       recipientEmail: parsed.data.to,
       subject: parsed.data.subject,
       body: parsed.data.body,
+      htmlBody: parsed.data.htmlBody,
       verificationStatus: verification.status as EmailVerificationStatus,
-      hasUnsubscribeFooter: parsed.data.hasUnsubscribeFooter,
+      // Never allow a client to bypass body/htmlBody unsubscribe inspection by sending hasUnsubscribeFooter: true
+      hasUnsubscribeFooter:
+        parsed.data.hasUnsubscribeFooter === false ? false : undefined,
     });
 
     if (!gateResult.allowed) {
@@ -433,6 +438,14 @@ export async function registerOutboundRoutes(
           return reply.code(400).send({
             code: 'UNKNOWN_MAIL_PROVIDER',
             message: `Unsupported webhook provider "${request.params.provider}"`,
+          });
+        }
+
+        if (provider === 'sandbox' && deps.authConfig.mode === 'live') {
+          return reply.code(403).send({
+            code: 'SANDBOX_WEBHOOK_DISABLED_IN_LIVE',
+            message:
+              'Sandbox mail webhook endpoint is disabled in live server mode.',
           });
         }
 

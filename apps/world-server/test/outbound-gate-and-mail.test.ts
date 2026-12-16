@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { DncRegistryService } from '../src/outbound/dnc-normalizer.js';
 import { LeadDiscoveryService } from '../src/outbound/discovery-service.js';
 import { EmailVerificationService } from '../src/outbound/verification-service.js';
-import { OutboundGateValidator } from '../src/outbound/outbound-gate.js';
+import { OutboundGateValidator, countUniqueOutboundLinks } from '../src/outbound/outbound-gate.js';
 import {
   MailTransportRegistry,
   createDefaultMailRegistry,
@@ -306,6 +306,232 @@ describe('Deterministic Outbound Gate & Multi-Provider Mail Sync', () => {
     });
     expect(hookRes.statusCode).toBe(200);
     expect(dnc.isSuppressed(wsId, 'ada@acme-saas.io').suppressed).toBe(true);
+
+    await app.close();
+  });
+
+  it('enforces_triple_brace_merge_tags_multi_url_markdown_html_body_and_parity_unsubscribe_defaults', async () => {
+    const dnc = new DncRegistryService();
+    const gate = new OutboundGateValidator({ dnc });
+
+    // Important 1: triple-brace merge tag & multi-URL markdown link counting
+    expect(countUniqueOutboundLinks('[https://one.test](https://one.test)')).toBe(1);
+    expect(countUniqueOutboundLinks('[https://one.test](https://two.test)')).toBe(2);
+    expect(
+      countUniqueOutboundLinks('[https://one.test https://two.test](https://three.test)'),
+    ).toBe(3);
+
+    const tripleBrace = gate.validate({
+      workspaceId: 'ws-1',
+      recipientEmail: 'ada@acme-saas.io',
+      subject: 'Quick question',
+      body: 'Hi {{{first_name}}}, let us chat.\nReply STOP to unsubscribe.',
+      verificationStatus: 'VALID',
+    });
+    expect(tripleBrace.allowed).toBe(false);
+    expect(tripleBrace.reasons).toEqual(['UNRESOLVED_MERGE_TAG']);
+
+    const multiUrlMarkdown = gate.validate({
+      workspaceId: 'ws-1',
+      recipientEmail: 'ada@acme-saas.io',
+      subject: 'Quick question',
+      body: 'Check [https://one.test https://two.test](https://three.test)\nReply STOP to unsubscribe.',
+      verificationStatus: 'VALID',
+    });
+    expect(multiUrlMarkdown.allowed).toBe(false);
+    expect(multiUrlMarkdown.reasons).toEqual(['TOO_MANY_LINKS']);
+
+    // Critical 2: htmlBody validation (words, links across body+htmlBody, merge tags, AI tells, unsubscribe)
+    const badHtml = gate.validate({
+      workspaceId: 'ws-1',
+      recipientEmail: 'ada@acme-saas.io',
+      subject: 'Clean subject',
+      body: 'Clean short text with https://one.test\nReply STOP to unsubscribe.',
+      htmlBody:
+        '<p>' +
+        'word '.repeat(221) +
+        '<a href="https://two.test">here</a> I&#8203;hope this email finds you well <a href="https://one.test?t={{tok}}">go</a></p>',
+      verificationStatus: 'VALID',
+    });
+    expect(badHtml.allowed).toBe(false);
+    expect(badHtml.reasons).toEqual(
+      expect.arrayContaining([
+        'BODY_TOO_LONG',
+        'TOO_MANY_LINKS',
+        'UNRESOLVED_MERGE_TAG',
+        'SPAM_OR_AI_TELL_DETECTED',
+        'MISSING_UNSUBSCRIBE',
+      ]),
+    );
+
+    // Multipart email with same single URL and unsubscribe in both body and htmlBody is allowed
+    const goodMultipart = gate.validate({
+      workspaceId: 'ws-1',
+      recipientEmail: 'ada@acme-saas.io',
+      subject: 'Clean subject',
+      body: 'See https://acme.co/sop\nReply STOP to unsubscribe.',
+      htmlBody:
+        '<p>See <a href="https://acme.co/sop">our SOP</a></p><p>Reply STOP to unsubscribe.</p>',
+      verificationStatus: 'VALID',
+    });
+    expect(goodMultipart.allowed).toBe(true);
+
+    // Important 2: validateWithWorkerParity forwards has_unsubscribe_footer: true when body has unsubscribe
+    const parityFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ allowed: true, reasons: [] }), { status: 200 }),
+    );
+    const parityGate = new OutboundGateValidator({
+      dnc,
+      intelMediaBaseUrl: 'http://intel-media.local',
+      internalToken: 'tok',
+      fetchImpl: parityFetch,
+    });
+    await parityGate.validateWithWorkerParity({
+      workspaceId: 'ws-1',
+      recipientEmail: 'ada@acme-saas.io',
+      subject: 'Clean subject',
+      body: 'Quick note.\nReply STOP to unsubscribe.',
+      verificationStatus: 'VALID',
+    });
+    expect(parityFetch).toHaveBeenCalledOnce();
+    const sentPayload = JSON.parse(
+      String((parityFetch.mock.calls[0]?.[1] as RequestInit).body),
+    );
+    expect(sentPayload.has_unsubscribe_footer).toBe(true);
+  });
+
+  it('blocks_sandbox_webhook_in_live_bare_domain_poisoning_permanent_bounces_and_send_unsub_bypass', async () => {
+    const signingSecret = 'test-signing-secret-carbon-fixes-32b';
+    const webhookSecret = 'whsec_carbon_fixes_123';
+    const dnc = new DncRegistryService();
+    const discovery = new LeadDiscoveryService({
+      fetchHtml: vi.fn().mockResolvedValue(''),
+      resolveDns: vi.fn().mockResolvedValue([{ address: '93.184.216.34', family: 4 }]),
+    });
+    const verifier = new EmailVerificationService({
+      dnc,
+      resolveMx: vi.fn().mockResolvedValue([{ exchange: 'mx.acme-saas.io', priority: 10 }]),
+    });
+    const outboundGate = new OutboundGateValidator({ dnc });
+    const mailRegistry = createDefaultMailRegistry({ dnc, webhookSecret });
+
+    // Critical 1: handleWebhook enforces HMAC even for provider='sandbox'
+    await expect(
+      mailRegistry.handleWebhook({
+        provider: 'sandbox',
+        rawBody: JSON.stringify({
+          type: 'email.bounced',
+          workspaceId: 'ws-1',
+          email: 'ada@acme-saas.io',
+        }),
+      }),
+    ).rejects.toMatchObject({ statusCode: 401, code: 'INVALID_WEBHOOK_SIGNATURE' });
+
+    // Critical 1 & Important 3: bare domain rejected with 400; Display Name <addr> & Permanent bounce accepted
+    const bareDomainBody = JSON.stringify({
+      type: 'email.bounced',
+      workspaceId: 'ws-1',
+      email: 'gmail.com',
+      bounceType: 'hard',
+    });
+    await expect(
+      mailRegistry.handleWebhook({
+        provider: 'resend',
+        rawBody: bareDomainBody,
+        signatureHex: createHmac('sha256', webhookSecret).update(bareDomainBody).digest('hex'),
+      }),
+    ).rejects.toMatchObject({ statusCode: 400, code: 'INVALID_WEBHOOK_EMAIL' });
+    expect(dnc.isSuppressed('ws-1', 'user@gmail.com').suppressed).toBe(false);
+
+    const permanentDisplayBody = JSON.stringify({
+      type: 'email.bounced',
+      workspaceId: 'ws-1',
+      email: 'Ada Lovelace <Ada@ＡＣＭＥ-ＰＥＲＭ.example>',
+      bounceType: 'Permanent',
+    });
+    await mailRegistry.handleWebhook({
+      provider: 'resend',
+      rawBody: permanentDisplayBody,
+      signatureHex: createHmac('sha256', webhookSecret)
+        .update(permanentDisplayBody)
+        .digest('hex'),
+    });
+    expect(dnc.isSuppressed('ws-1', 'ada@acme-perm.example').suppressed).toBe(true);
+
+    // Live Fastify app blocks /webhooks/mail/sandbox (403) & rejects client hasUnsubscribeFooter: true bypass (422)
+    const app = Fastify();
+    await registerOutboundRoutes(app, {
+      authConfig: { mode: 'live', approvalSigningSecret: signingSecret },
+      dnc,
+      discovery,
+      verifier,
+      outboundGate,
+      mailRegistry,
+    });
+
+    const sandboxHookRes = await app.inject({
+      method: 'POST',
+      url: '/webhooks/mail/sandbox',
+      headers: { 'content-type': 'application/json' },
+      payload: JSON.stringify({ type: 'email.bounced', email: 'x@acme-saas.io' }),
+    });
+    expect(sandboxHookRes.statusCode).toBe(403);
+    expect(sandboxHookRes.json().code).toBe('SANDBOX_WEBHOOK_DISABLED_IN_LIVE');
+
+    const badEmailHookRes = await app.inject({
+      method: 'POST',
+      url: '/webhooks/mail/resend',
+      headers: {
+        'content-type': 'application/json',
+        'x-resend-signature': createHmac('sha256', webhookSecret)
+          .update(bareDomainBody)
+          .digest('hex'),
+      },
+      payload: bareDomainBody,
+    });
+    expect(badEmailHookRes.statusCode).toBe(400);
+    expect(badEmailHookRes.json().code).toBe('INVALID_WEBHOOK_EMAIL');
+
+    const wsId = '77777777-7777-4777-8777-777777777777';
+    const token = issueHumanSessionToken(
+      { occupantId: 'human-sec', workspaceId: wsId },
+      signingSecret,
+    );
+
+    const bypassAttempt = await app.inject({
+      method: 'POST',
+      url: '/api/outbound/send',
+      headers: { authorization: `Bearer ${token}` },
+      payload: {
+        provider: 'resend',
+        from: 'ops@botworld.test',
+        to: 'ada@acme-saas.io',
+        subject: 'Quick note',
+        body: 'Please check out our proposal today.',
+        hasUnsubscribeFooter: true,
+        sandbox: true,
+      },
+    });
+    expect(bypassAttempt.statusCode).toBe(422);
+    expect(bypassAttempt.json().reasons).toContain('MISSING_UNSUBSCRIBE');
+
+    const htmlLinkBypassAttempt = await app.inject({
+      method: 'POST',
+      url: '/api/outbound/send',
+      headers: { authorization: `Bearer ${token}` },
+      payload: {
+        provider: 'resend',
+        from: 'ops@botworld.test',
+        to: 'ada@acme-saas.io',
+        subject: 'Quick note',
+        body: 'See https://one.test\nReply STOP to unsubscribe.',
+        htmlBody:
+          '<p>See <a href="https://two.test">here</a></p><p>Reply STOP to unsubscribe.</p>',
+        sandbox: true,
+      },
+    });
+    expect(htmlLinkBypassAttempt.statusCode).toBe(422);
+    expect(htmlLinkBypassAttempt.json().reasons).toContain('TOO_MANY_LINKS');
 
     await app.close();
   });

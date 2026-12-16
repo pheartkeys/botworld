@@ -1,6 +1,8 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   DncRegistryService,
+  InvalidEmailError,
+  canonicalizeEmailAndDomain,
   tryCanonicalizeEmailAndDomain,
 } from './dnc-normalizer.js';
 
@@ -131,6 +133,27 @@ export class InvalidWebhookSignatureError extends MailTransportError {
   constructor(message = 'Invalid webhook HMAC signature') {
     super(401, 'INVALID_WEBHOOK_SIGNATURE', message);
     this.name = 'InvalidWebhookSignatureError';
+  }
+}
+
+function extractWebhookEmailAddress(rawValue: string): string {
+  const trimmed = rawValue.trim();
+  const ltIdx = trimmed.lastIndexOf('<');
+  const gtIdx = ltIdx !== -1 ? trimmed.indexOf('>', ltIdx + 1) : -1;
+  const candidate =
+    ltIdx !== -1 && gtIdx > ltIdx ? trimmed.slice(ltIdx + 1, gtIdx) : trimmed;
+
+  try {
+    return canonicalizeEmailAndDomain(candidate).email;
+  } catch (err) {
+    if (err instanceof InvalidEmailError) {
+      throw new MailTransportError(
+        400,
+        'INVALID_WEBHOOK_EMAIL',
+        `Bounce/complaint webhook recipient must be a valid email address: ${err.message}`,
+      );
+    }
+    throw err;
   }
 }
 
@@ -693,37 +716,35 @@ export class MailTransportRegistry {
 
   async handleWebhook(input: MailWebhookInput): Promise<MailWebhookResult> {
     const secret = input.secret ?? this.webhookSecret;
-    if (input.provider !== 'sandbox') {
-      if (!secret) {
-        throw new InvalidWebhookSignatureError(
-          'Webhook signing secret is not configured',
-        );
-      }
-      const expectedDigest = createHmac('sha256', secret)
-        .update(input.rawBody)
-        .digest();
+    if (!secret) {
+      throw new InvalidWebhookSignatureError(
+        'Webhook signing secret is not configured',
+      );
+    }
+    const expectedDigest = createHmac('sha256', secret)
+      .update(input.rawBody)
+      .digest();
 
-      const hexCandidate = input.signatureHex ?? input.signatureHeader ?? '';
-      const hexOk = hexCandidate
-        ? timingSafeHexDigestMatch(hexCandidate, expectedDigest)
+    const hexCandidate = input.signatureHex ?? input.signatureHeader ?? '';
+    const hexOk = hexCandidate
+      ? timingSafeHexDigestMatch(hexCandidate, expectedDigest)
+      : false;
+    const svixOk =
+      !hexOk &&
+      Boolean(input.signatureHeader && input.svixId && input.webhookTimestamp)
+        ? verifySvixSignature(
+            input.rawBody,
+            input.signatureHeader!,
+            input.svixId!,
+            input.webhookTimestamp!,
+            secret,
+          )
         : false;
-      const svixOk =
-        !hexOk &&
-        Boolean(input.signatureHeader && input.svixId && input.webhookTimestamp)
-          ? verifySvixSignature(
-              input.rawBody,
-              input.signatureHeader!,
-              input.svixId!,
-              input.webhookTimestamp!,
-              secret,
-            )
-          : false;
 
-      if (!hexOk && !svixOk) {
-        throw new InvalidWebhookSignatureError(
-          'Webhook HMAC signature verification failed',
-        );
-      }
+    if (!hexOk && !svixOk) {
+      throw new InvalidWebhookSignatureError(
+        'Webhook HMAC signature verification failed',
+      );
     }
 
     let payload: Record<string, unknown>;
@@ -760,8 +781,10 @@ export class MailTransportRegistry {
     // Bounce / Spam complaint -> NFKC+IDNA DNC suppression
     const rawBounceType = String(
       payload.bounceType ??
+        payload.bounce_type ??
         payload.Type ??
         (dataObj?.bounce as { type?: string } | undefined)?.type ??
+        dataObj?.bounceType ??
         '',
     )
       .trim()
@@ -779,16 +802,27 @@ export class MailTransportRegistry {
       eventType === 'email.complained' || eventType === 'SpamComplaint';
     const isHardBounce =
       (eventType === 'email.bounced' &&
-        (rawBounceType === '' || rawBounceType === 'hard')) ||
+        (rawBounceType === '' ||
+          rawBounceType === 'hard' ||
+          rawBounceType === 'permanent')) ||
       (eventType === 'Bounce' &&
         (rawBounceType === '' ||
           rawBounceType === 'hardbounce' ||
-          rawBounceType === 'hard'));
+          rawBounceType === 'hard' ||
+          rawBounceType === 'permanent'));
 
-    if ((isComplaint || isHardBounce) && rawTargetEmail) {
+    if (isComplaint || isHardBounce) {
+      if (!rawTargetEmail.trim()) {
+        throw new MailTransportError(
+          400,
+          'INVALID_WEBHOOK_EMAIL',
+          'Bounce/complaint webhook payload is missing recipient email address',
+        );
+      }
+      const validatedEmail = extractWebhookEmailAddress(rawTargetEmail);
       const suppression = this.dnc.addSuppression({
         workspaceId,
-        emailOrDomain: rawTargetEmail,
+        emailOrDomain: validatedEmail,
         reason: isComplaint ? 'SPAM_COMPLAINT' : 'HARD_BOUNCE',
         nowMs: this.nowMs(),
       });

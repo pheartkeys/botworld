@@ -1,3 +1,4 @@
+import { stripHtmlMarkupLinearOnce } from '@botworld/a2ui';
 import {
   DncRegistryService,
   tryCanonicalizeDomain,
@@ -45,6 +46,7 @@ export interface OutboundGateInput {
   recipientEmail: string;
   subject: string;
   body: string;
+  htmlBody?: string;
   verificationStatus?: EmailVerificationStatus;
   hasUnsubscribeFooter?: boolean;
   dncDomains?: string[];
@@ -80,6 +82,42 @@ function normalizeForLexicalScan(raw: string): string {
     .toLowerCase();
 }
 
+function decodeHtmlEntities(raw: string): string {
+  return raw.replace(
+    /&(#x[0-9a-fA-F]{1,6}|#\d{1,7}|amp|lt|gt|quot|apos|nbsp|rsquo|lsquo|rdquo|ldquo);/gi,
+    (full, entity: string) => {
+      const lower = entity.toLowerCase();
+      if (lower === 'amp') return '&';
+      if (lower === 'lt') return '<';
+      if (lower === 'gt') return '>';
+      if (lower === 'quot' || lower === 'ldquo' || lower === 'rdquo') {
+        return '"';
+      }
+      if (lower === 'apos' || lower === 'lsquo' || lower === 'rsquo') {
+        return "'";
+      }
+      if (lower === 'nbsp') return ' ';
+      if (lower.startsWith('#x')) {
+        const cp = Number.parseInt(lower.slice(2), 16);
+        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+      }
+      if (lower.startsWith('#')) {
+        const cp = Number.parseInt(lower.slice(1), 10);
+        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+      }
+      return full;
+    },
+  );
+}
+
+function extractPlainTextFromHtml(rawHtml: string): string {
+  const stripped = stripHtmlMarkupLinearOnce(rawHtml);
+  return decodeHtmlEntities(stripped)
+    .replace(ZERO_WIDTH_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function isAsciiWhitespace(code: number): boolean {
   return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
 }
@@ -96,14 +134,68 @@ function isUrlChar(code: number): boolean {
   );
 }
 
+function scanRawHttpUrlsOutsideSpans(
+  cleaned: string,
+  coveredSpans: TextSpan[],
+): string[] {
+  const urls: string[] = [];
+  const lower = cleaned.toLowerCase();
+  const sortedSpans =
+    coveredSpans.length > 1
+      ? [...coveredSpans].sort((a, b) => a.start - b.start)
+      : coveredSpans;
+
+  let spanIdx = 0;
+  let pos = 0;
+
+  while (pos < lower.length) {
+    const nextHttp = lower.indexOf('http://', pos);
+    const nextHttps = lower.indexOf('https://', pos);
+    let hit = -1;
+    if (nextHttp !== -1 && nextHttps !== -1) {
+      hit = Math.min(nextHttp, nextHttps);
+    } else {
+      hit = nextHttp !== -1 ? nextHttp : nextHttps;
+    }
+
+    if (hit === -1) {
+      break;
+    }
+
+    while (spanIdx < sortedSpans.length && sortedSpans[spanIdx].end <= hit) {
+      spanIdx++;
+    }
+
+    if (
+      spanIdx < sortedSpans.length &&
+      hit >= sortedSpans[spanIdx].start &&
+      hit < sortedSpans[spanIdx].end
+    ) {
+      pos = sortedSpans[spanIdx].end;
+      continue;
+    }
+
+    let end = hit;
+    while (end < cleaned.length && isUrlChar(cleaned.charCodeAt(end))) {
+      end++;
+    }
+
+    urls.push(cleaned.slice(hit, end));
+    pos = end > hit ? end : hit + 1;
+  }
+
+  return urls;
+}
+
 /**
- * Counts distinct HTTP(S) URLs in linear O(N) time without double-counting
- * markdown `[label](url)` anchors (such as `[https://a.co](https://a.co)`).
+ * Extracts HTTP(S) URLs from plain/markdown copy in linear O(N) time.
+ * Deduplicates a URL inside `[label](target)` ONLY when `label.trim()` equals
+ * `target`; counts distinct `http(s)://` URLs inside `label` and `target`.
  */
-export function countUniqueOutboundLinks(text: string): number {
+export function extractOutboundLinks(text: string): string[] {
   const cleaned = text.replace(ZERO_WIDTH_RE, '');
   const coveredSpans: TextSpan[] = [];
-  let linkCount = 0;
+  const extractedUrls: string[] = [];
 
   // 1. Scan markdown links `[label](url)` linearly
   let i = 0;
@@ -142,10 +234,17 @@ export function countUniqueOutboundLinks(text: string): number {
       }
 
       if (depth === 0) {
+        const label = cleaned.slice(openBracket + 1, b).trim();
         const target = cleaned.slice(b + 2, p - 1).trim();
-        if (/^https?:\/\//i.test(target)) {
-          linkCount++;
-          coveredSpans.push({ start: openBracket, end: p });
+        if (/^https?:\/\/\S+$/i.test(target)) {
+          extractedUrls.push(target);
+          if (label.toLowerCase() === target.toLowerCase()) {
+            // Identical `[url](url)` counts once: cover the entire markdown link
+            coveredSpans.push({ start: openBracket, end: p });
+          } else {
+            // Different label text (or multi-URL label): cover only `](target)` so label URLs still count
+            coveredSpans.push({ start: b, end: p });
+          }
         }
         i = p;
         continue;
@@ -157,71 +256,123 @@ export function countUniqueOutboundLinks(text: string): number {
     i = b < cleaned.length && cleaned.charCodeAt(b) === 91 ? b : b + 1;
   }
 
-  // 2. Scan raw `http://` / `https://` URLs outside already-covered markdown spans
-  const lower = cleaned.toLowerCase();
-  let spanIdx = 0;
-  let pos = 0;
+  // 2. Scan raw `http://` / `https://` URLs outside covered spans
+  extractedUrls.push(...scanRawHttpUrlsOutsideSpans(cleaned, coveredSpans));
+  return extractedUrls;
+}
 
-  while (pos < lower.length) {
-    const nextHttp = lower.indexOf('http://', pos);
-    const nextHttps = lower.indexOf('https://', pos);
-    let hit = -1;
-    if (nextHttp !== -1 && nextHttps !== -1) {
-      hit = Math.min(nextHttp, nextHttps);
-    } else {
-      hit = nextHttp !== -1 ? nextHttp : nextHttps;
+export function countUniqueOutboundLinks(text: string): number {
+  return extractOutboundLinks(text).length;
+}
+
+/**
+ * Extracts outbound HTTP(S) links from HTML `<a href="...">` / `<area href="...">`
+ * attributes plus any raw HTTP(S) URLs in HTML text, deduplicating `<a href="U">U</a>`
+ * only when the stripped inner anchor text equals `href`.
+ */
+export function extractOutboundLinksFromHtml(rawHtml: string): string[] {
+  const cleaned = rawHtml.replace(ZERO_WIDTH_RE, '');
+  const urls: string[] = [];
+  const coveredSpans: TextSpan[] = [];
+
+  const anchorTagRe = /<(?:a|area)\b[^>]*>/gi;
+  for (const tagMatch of cleaned.matchAll(anchorTagRe)) {
+    const tagStr = tagMatch[0];
+    const tagStart = tagMatch.index ?? 0;
+    const tagEnd = tagStart + tagStr.length;
+
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/i.exec(
+      tagStr,
+    );
+    const rawHref = (
+      hrefMatch?.[1] ??
+      hrefMatch?.[2] ??
+      hrefMatch?.[3] ??
+      ''
+    ).trim();
+    const decodedHref = decodeHtmlEntities(rawHref).trim();
+
+    if (/^https?:\/\/\S+$/i.test(decodedHref)) {
+      urls.push(decodedHref);
+      if (hrefMatch && hrefMatch.index !== undefined) {
+        coveredSpans.push({
+          start: tagStart + hrefMatch.index,
+          end: tagStart + hrefMatch.index + hrefMatch[0].length,
+        });
+      }
+
+      if (tagStr.toLowerCase().startsWith('<a')) {
+        const lowerTail = cleaned.toLowerCase();
+        const closeTag = lowerTail.indexOf('</a>', tagEnd);
+        if (closeTag !== -1) {
+          const innerPlain = extractPlainTextFromHtml(
+            cleaned.slice(tagEnd, closeTag),
+          );
+          if (innerPlain.toLowerCase() === decodedHref.toLowerCase()) {
+            coveredSpans.push({ start: tagEnd, end: closeTag });
+          }
+        }
+      }
     }
-
-    if (hit === -1) {
-      break;
-    }
-
-    while (spanIdx < coveredSpans.length && coveredSpans[spanIdx].end <= hit) {
-      spanIdx++;
-    }
-
-    if (
-      spanIdx < coveredSpans.length &&
-      hit >= coveredSpans[spanIdx].start &&
-      hit < coveredSpans[spanIdx].end
-    ) {
-      pos = coveredSpans[spanIdx].end;
-      continue;
-    }
-
-    let end = hit;
-    while (end < cleaned.length && isUrlChar(cleaned.charCodeAt(end))) {
-      end++;
-    }
-
-    linkCount++;
-    pos = end > hit ? end : hit + 1;
   }
 
-  return linkCount;
+  // Strip remaining HTML tags outside covered `href` spans and scan visible text for raw URLs
+  let cursor = 0;
+  const uncoveredPieces: string[] = [];
+  const sortedSpans = [...coveredSpans].sort((a, b) => a.start - b.start);
+  for (const span of sortedSpans) {
+    if (span.start > cursor) {
+      uncoveredPieces.push(cleaned.slice(cursor, span.start));
+    }
+    uncoveredPieces.push(' ');
+    cursor = Math.max(cursor, span.end);
+  }
+  if (cursor < cleaned.length) {
+    uncoveredPieces.push(cleaned.slice(cursor));
+  }
+
+  const remainingText = extractPlainTextFromHtml(uncoveredPieces.join(''));
+  urls.push(...scanRawHttpUrlsOutsideSpans(remainingText, []));
+  return urls;
 }
 
 function hasUnresolvedMergeTag(text: string): boolean {
   const cleaned = text.replace(ZERO_WIDTH_RE, '');
   let pos = 0;
+  let lastScannedClose = -1;
+
   while (pos < cleaned.length) {
     const open = cleaned.indexOf('{{', pos);
     if (open === -1) return false;
-    const close = cleaned.indexOf('}}', open + 2);
+
+    const searchFrom = open + 2;
+    const close =
+      lastScannedClose >= searchFrom
+        ? lastScannedClose
+        : cleaned.indexOf('}}', searchFrom);
     if (close === -1) return false;
-    const inner = cleaned.slice(open + 2, close);
+    lastScannedClose = close;
+
+    const inner = cleaned.slice(searchFrom, close);
     if (!inner.includes('\n') && !inner.includes('{')) {
       return true;
     }
-    pos = open + 2;
+    pos = open + 1;
   }
   return false;
 }
 
+function countWords(text: string): number {
+  const cleaned = text.replace(ZERO_WIDTH_RE, '').trim();
+  if (!cleaned) return 0;
+  return cleaned.split(/\s+/).filter(Boolean).length;
+}
+
 /**
  * Deterministic outbound compliance gate enforcing subject/body ceilings,
- * single-link limit, merge-tag completeness, zero-width-stripped AI-tell/spam
- * filtering, NFKC+IDNA DNC blocking, verification gating, and unsubscribe footer checks.
+ * single-link limit (across `body` and `htmlBody`), merge-tag completeness,
+ * zero-width-stripped AI-tell/spam filtering, NFKC+IDNA DNC blocking,
+ * verification gating, and unsubscribe footer checks.
  */
 export class OutboundGateValidator {
   private readonly dnc: DncRegistryService;
@@ -247,28 +398,52 @@ export class OutboundGateValidator {
       reasons.push('SUBJECT_TOO_LONG');
     }
 
-    const cleanBodyForWords = input.body.replace(ZERO_WIDTH_RE, '').trim();
-    const words = cleanBodyForWords
-      ? cleanBodyForWords.split(/\s+/).filter(Boolean)
-      : [];
-    if (words.length > MAX_OUTBOUND_BODY_WORDS) {
+    const htmlPlainText =
+      typeof input.htmlBody === 'string'
+        ? extractPlainTextFromHtml(input.htmlBody)
+        : undefined;
+
+    if (
+      countWords(input.body) > MAX_OUTBOUND_BODY_WORDS ||
+      (htmlPlainText !== undefined &&
+        countWords(htmlPlainText) > MAX_OUTBOUND_BODY_WORDS)
+    ) {
       reasons.push('BODY_TOO_LONG');
     }
 
-    if (countUniqueOutboundLinks(input.body) > MAX_OUTBOUND_LINKS) {
+    const bodyLinks = extractOutboundLinks(input.body);
+    const htmlLinks =
+      typeof input.htmlBody === 'string'
+        ? extractOutboundLinksFromHtml(input.htmlBody)
+        : [];
+    const distinctLinkSet = new Set(
+      [...bodyLinks, ...htmlLinks].map((u) => u.toLowerCase()),
+    );
+    if (
+      bodyLinks.length > MAX_OUTBOUND_LINKS ||
+      htmlLinks.length > MAX_OUTBOUND_LINKS ||
+      distinctLinkSet.size > MAX_OUTBOUND_LINKS
+    ) {
       reasons.push('TOO_MANY_LINKS');
     }
 
     if (
       hasUnresolvedMergeTag(input.subject) ||
-      hasUnresolvedMergeTag(input.body)
+      hasUnresolvedMergeTag(input.body) ||
+      (typeof input.htmlBody === 'string' &&
+        (hasUnresolvedMergeTag(input.htmlBody) ||
+          hasUnresolvedMergeTag(htmlPlainText ?? '')))
     ) {
       reasons.push('UNRESOLVED_MERGE_TAG');
     }
 
     const normalizedSubject = normalizeForLexicalScan(input.subject);
     const normalizedBody = normalizeForLexicalScan(input.body);
-    const combinedLexical = `${normalizedSubject} ${normalizedBody}`;
+    const normalizedHtmlText =
+      htmlPlainText !== undefined
+        ? normalizeForLexicalScan(htmlPlainText)
+        : '';
+    const combinedLexical = `${normalizedSubject} ${normalizedBody} ${normalizedHtmlText}`;
 
     if (
       AI_TELL_AND_SPAM_PHRASES.some((phrase) => combinedLexical.includes(phrase))
@@ -316,11 +491,19 @@ export class OutboundGateValidator {
 
     if (input.hasUnsubscribeFooter === false) {
       reasons.push('MISSING_UNSUBSCRIBE');
-    } else if (
-      input.hasUnsubscribeFooter === undefined &&
-      !UNSUBSCRIBE_TEXT_RE.test(normalizedBody)
-    ) {
-      reasons.push('MISSING_UNSUBSCRIBE');
+    } else if (input.hasUnsubscribeFooter === undefined) {
+      const hasBodyText = normalizedBody.length > 0;
+      const bodyHasUnsub = UNSUBSCRIBE_TEXT_RE.test(normalizedBody);
+      const hasHtml = normalizedHtmlText.length > 0;
+      const htmlHasUnsub = UNSUBSCRIBE_TEXT_RE.test(normalizedHtmlText);
+
+      if (
+        (hasBodyText && !bodyHasUnsub) ||
+        (hasHtml && !htmlHasUnsub) ||
+        (!hasBodyText && !hasHtml)
+      ) {
+        reasons.push('MISSING_UNSUBSCRIBE');
+      }
     }
 
     return {
@@ -353,7 +536,9 @@ export class OutboundGateValidator {
             body: input.body,
             dnc_domains: input.dncDomains ?? [],
             verification_status: input.verificationStatus ?? 'UNKNOWN',
-            has_unsubscribe_footer: input.hasUnsubscribeFooter ?? false,
+            has_unsubscribe_footer:
+              input.hasUnsubscribeFooter ??
+              !local.reasons.includes('MISSING_UNSUBSCRIBE'),
           }),
           signal: AbortSignal.timeout(5_000),
         },
