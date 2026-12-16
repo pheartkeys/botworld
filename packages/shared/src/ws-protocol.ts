@@ -4,6 +4,8 @@ import {
   DeliverableBottleneckAlertSchema,
   DeliverableStageSchema,
 } from './deliverables.js';
+import { CollarIndicatorSchema } from './gatekeeper.js';
+import { WorkVisaStatusSchema } from './intercompany.js';
 import { CitizenAvatarSpecSchema, OccupantKindSchema } from './occupants.js';
 
 export const ConnectedCitizenSchema = z.object({
@@ -11,6 +13,9 @@ export const ConnectedCitizenSchema = z.object({
   displayName: z.string().min(1),
   kind: OccupantKindSchema,
   workspaceId: z.string().min(1).optional(),
+  homeWorkspaceId: z.string().min(1).optional(),
+  visitingVisaId: z.string().min(1).optional(),
+  collarIndicator: CollarIndicatorSchema.optional(),
   avatar: CitizenAvatarSpecSchema.optional(),
   x: z.number(),
   y: z.number(),
@@ -117,6 +122,32 @@ export const ServerWorldFrameSchema = z.discriminatedUnion('type', [
     metroTrams: z.array(MetroTramStateSchema),
     capsules: z.array(PneumaticCapsuleStateSchema),
     bottlenecks: z.array(DeliverableBottleneckAlertSchema),
+  }),
+  z.object({
+    type: z.literal('citizen_collar_alert'),
+    shardId: z.string().min(1).optional(),
+    occupantId: z.string().min(1),
+    indicator: CollarIndicatorSchema,
+    approvalRequestId: z.string().min(1).optional(),
+    visaId: z.string().min(1).optional(),
+  }),
+  z.object({
+    type: z.literal('citizenCollarAlert'),
+    shardId: z.string().min(1).optional(),
+    occupantId: z.string().min(1),
+    indicator: CollarIndicatorSchema,
+    approvalRequestId: z.string().min(1).optional(),
+    visaId: z.string().min(1).optional(),
+  }),
+  z.object({
+    type: z.literal('embassy_visa_presence'),
+    shardId: z.string().min(1),
+    occupantId: z.string().min(1),
+    hostWorkspaceId: z.string().min(1),
+    homeWorkspaceId: z.string().min(1),
+    visaId: z.string().min(1),
+    status: WorkVisaStatusSchema,
+    indicator: CollarIndicatorSchema,
   }),
   z.object({
     type: z.literal('error'),
