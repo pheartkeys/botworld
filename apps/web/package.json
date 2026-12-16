@@ -10,6 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@botworld/a2ui": "workspace:*",
     "@botworld/shared": "workspace:*",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

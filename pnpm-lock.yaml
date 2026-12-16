@@ -17,6 +17,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@botworld/a2ui':
+        specifier: workspace:*
+        version: link:../../packages/a2ui
       '@botworld/shared':
         specifier: workspace:*
         version: link:../../packages/shared
