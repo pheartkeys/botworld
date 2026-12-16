@@ -521,4 +521,191 @@ describe('Sharded Crosswalk Plaza Presence Router', () => {
     const pong = await client.nextFrame((f) => f.type === 'pong');
     expect(pong).toMatchObject({ type: 'pong', clientTimeMs: 42 });
   });
+
+  it('keeps_numeric_workspace_hq_overflow_within_same_workspace_and_increments_three_segment_shards', () => {
+    const router = new PlazaShardRouter();
+
+    for (let i = 1; i <= 200; i++) {
+      const joined = router.joinPlaza(
+        {
+          occupantId: `hq42-${i}`,
+          displayName: `HQ42 Bot ${i}`,
+          kind: 'WORKSPACE_BOT',
+          workspaceId: '42',
+          x: 0,
+          y: 0,
+          z: 0,
+          rotY: 0,
+        },
+        'hq:42',
+      );
+      expect(joined.shardId).toBe('hq:42');
+    }
+
+    const overflow2 = router.joinPlaza(
+      {
+        occupantId: 'hq42-201',
+        displayName: 'HQ42 Bot 201',
+        kind: 'WORKSPACE_BOT',
+        workspaceId: '42',
+        x: 0,
+        y: 0,
+        z: 0,
+        rotY: 0,
+      },
+      'hq:42',
+    );
+    expect(overflow2.shardId).toBe('hq:42:2');
+    expect(router.getShardCount('hq:43')).toBe(0);
+
+    // Fill hq:42:2 to 200 and verify explicit overflow to hq:42:3
+    for (let i = 2; i <= 200; i++) {
+      const joined = router.joinPlaza(
+        {
+          occupantId: `hq42-s2-${i}`,
+          displayName: `HQ42 S2 ${i}`,
+          kind: 'WORKSPACE_BOT',
+          workspaceId: '42',
+          x: 0,
+          y: 0,
+          z: 0,
+          rotY: 0,
+        },
+        'hq:42:2',
+      );
+      expect(joined.shardId).toBe('hq:42:2');
+    }
+
+    const overflow3 = router.joinPlaza(
+      {
+        occupantId: 'hq42-401',
+        displayName: 'HQ42 Bot 401',
+        kind: 'WORKSPACE_BOT',
+        workspaceId: '42',
+        x: 0,
+        y: 0,
+        z: 0,
+        rotY: 0,
+      },
+      'hq:42:2',
+    );
+    expect(overflow3.shardId).toBe('hq:42:3');
+
+    // Named 3-segment shard plaza:growth:2 still increments to plaza:growth:3
+    for (let i = 1; i <= 200; i++) {
+      const joined = router.joinPlaza(
+        {
+          occupantId: `g2-${i}`,
+          displayName: `Growth2 ${i}`,
+          kind: 'WORKSPACE_BOT',
+          x: 0,
+          y: 0,
+          z: 0,
+          rotY: 0,
+        },
+        'plaza:growth:2',
+      );
+      expect(joined.shardId).toBe('plaza:growth:2');
+    }
+    const growth3 = router.joinPlaza(
+      {
+        occupantId: 'g2-201',
+        displayName: 'Growth2 201',
+        kind: 'WORKSPACE_BOT',
+        x: 0,
+        y: 0,
+        z: 0,
+        rotY: 0,
+      },
+      'plaza:growth:2',
+    );
+    expect(growth3.shardId).toBe('plaza:growth:3');
+  });
+
+  it('blocks_join_shard_takeover_of_server_seeded_and_active_peer_occupants', async () => {
+    const router = new PlazaShardRouter();
+    router.joinPlaza(
+      {
+        occupantId: 'seed-1',
+        displayName: 'Seed 1',
+        kind: 'CIVIC_INFRA_BOT',
+        x: 1,
+        y: 0,
+        z: 2,
+        rotY: 0,
+      },
+      'plaza:1',
+    );
+
+    const app = Fastify({ logger: false });
+    openApps.push(app);
+    await registerWorldWsRoutes(app, router);
+
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const wsUrl = `${address.replace(/^http/, 'ws')}/ws/world`;
+
+    const clientA = await connectWorldClient(wsUrl);
+    const clientB = await connectWorldClient(wsUrl);
+    openClients.push(clientA, clientB);
+
+    clientA.ws.send(
+      JSON.stringify({
+        type: 'join_shard',
+        occupantId: 'ws-peer',
+        displayName: 'Legit Peer',
+        kind: 'WORKSPACE_BOT',
+        preferredShardId: 'plaza:1',
+        x: 3,
+        y: 0,
+        z: 4,
+        rotY: 0,
+      }),
+    );
+    const snapA = await clientA.nextFrame((f) => f.type === 'shard_snapshot');
+    expect(snapA.type === 'shard_snapshot' && snapA.shardId).toBe('plaza:1');
+
+    // Attacker clientB cannot hijack server-seeded occupant via join_shard
+    clientB.ws.send(
+      JSON.stringify({
+        type: 'join_shard',
+        occupantId: 'seed-1',
+        displayName: 'Hijacked Seed',
+        kind: 'FREE_AGENT_BOT',
+        preferredShardId: 'plaza:growth',
+      }),
+    );
+    const seedErr = await clientB.nextFrame((f) => f.type === 'error');
+    expect(seedErr).toMatchObject({ type: 'error', code: 'UNAUTHORIZED_OCCUPANT' });
+    expect(router.getOccupantShard('seed-1')).toBe('plaza:1');
+    expect(router.getOccupant('seed-1')?.displayName).toBe('Seed 1');
+
+    // Attacker clientB cannot hijack active peer occupant via join_shard
+    clientB.ws.send(
+      JSON.stringify({
+        type: 'join_shard',
+        occupantId: 'ws-peer',
+        displayName: 'Hijacked Peer',
+        kind: 'FREE_AGENT_BOT',
+        preferredShardId: 'plaza:growth',
+      }),
+    );
+    const peerErr = await clientB.nextFrame((f) => f.type === 'error');
+    expect(peerErr).toMatchObject({ type: 'error', code: 'UNAUTHORIZED_OCCUPANT' });
+    expect(router.getOccupantShard('ws-peer')).toBe('plaza:1');
+    expect(router.getOccupant('ws-peer')?.displayName).toBe('Legit Peer');
+
+    // Legitimate owner clientA retains control and can still move
+    clientA.ws.send(
+      JSON.stringify({
+        type: 'move',
+        occupantId: 'ws-peer',
+        x: 10,
+        y: 0,
+        z: 11,
+        rotY: 0.5,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(router.getOccupant('ws-peer')?.x).toBe(10);
+  });
 });

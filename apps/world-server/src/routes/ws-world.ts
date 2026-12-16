@@ -120,6 +120,19 @@ export async function registerWorldWsRoutes(
     const previousOwner = occupantSockets.get(frame.occupantId);
     const previousShardId = router.getOccupantShard(frame.occupantId);
 
+    if (
+      previousShardId &&
+      previousOwner !== socket &&
+      (!previousOwner || previousOwner.readyState === previousOwner.OPEN)
+    ) {
+      sendError(
+        socket,
+        'UNAUTHORIZED_OCCUPANT',
+        `Occupant "${frame.occupantId}" is already controlled by another session`,
+      );
+      return;
+    }
+
     const joined = router.joinPlaza(
       {
         occupantId: frame.occupantId,

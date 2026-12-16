@@ -16,7 +16,7 @@ const DEFAULT_BOT_PET_AVATAR: CitizenAvatarSpec = {
 };
 
 const NUMERIC_PLAZA_RE = /^plaza:([1-9]\d*)$/;
-const TRAILING_SHARD_INDEX_RE = /^(.+):([1-9]\d*)$/;
+const TRAILING_SHARD_INDEX_RE = /^([^:]+:[^:]+):([1-9]\d*)$/;
 
 export interface TransformUpdate {
   x: number;
