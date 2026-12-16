@@ -96,6 +96,13 @@ function handleFederationError(reply: FastifyReply, err: unknown) {
   throw err;
 }
 
+interface FederationRoutesState {
+  deps: RegisterFederationRoutesDeps;
+  nowMs: () => number;
+}
+
+const federationRoutesState = new WeakMap<FastifyInstance, FederationRoutesState>();
+
 /**
  * Registers authenticated `/api/federation/*` routes for frontier chunk annexation,
  * `OccupantPassport@1.0` admission, and `DeliverableManifest@1.0` transfer.
@@ -104,21 +111,30 @@ export async function registerFederationRoutes(
   app: FastifyInstance,
   deps: RegisterFederationRoutesDeps,
 ): Promise<void> {
-  const nowMs = deps.nowMs ?? deps.authConfig.nowMs ?? Date.now;
+  const nextNowMs = deps.nowMs ?? deps.authConfig.nowMs ?? Date.now;
+  const existing = federationRoutesState.get(app);
+  if (existing) {
+    existing.deps = deps;
+    existing.nowMs = nextNowMs;
+    return;
+  }
+
+  const state: FederationRoutesState = { deps, nowMs: nextNowMs };
+  federationRoutesState.set(app, state);
 
   app.get('/api/federation/frontier/chunks', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
-    await deps.ensureDbMigrated();
-    const chunks = await withPublicCivicContext(deps.dbPool, (tx) =>
+    await state.deps.ensureDbMigrated();
+    const chunks = await withPublicCivicContext(state.deps.dbPool, (tx) =>
       CivicChunksRepo.listChunks(tx),
     );
     return reply.code(200).send({ chunks });
   });
 
   app.post('/api/federation/frontier/annex', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsed = AnnexFrontierBodySchema.safeParse(request.body ?? {});
@@ -129,15 +145,15 @@ export async function registerFederationRoutes(
       });
     }
 
-    await deps.ensureDbMigrated();
+    await state.deps.ensureDbMigrated();
     const chunk = await withTenantContext(
-      deps.dbPool,
+      state.deps.dbPool,
       {
         workspaceId: principal.workspaceId,
         occupantId: principal.occupantId,
       },
       (tx) =>
-        deps.frontierExpansion.annexNextFrontierChunk(tx, {
+        state.deps.frontierExpansion.annexNextFrontierChunk(tx, {
           ownerWorkspaceId: principal.workspaceId,
           ...(parsed.data.districtKind
             ? { districtKind: parsed.data.districtKind }
@@ -146,7 +162,7 @@ export async function registerFederationRoutes(
           ...(parsed.data.metadataJson
             ? { metadataJson: parsed.data.metadataJson }
             : {}),
-          nowMs: nowMs(),
+          nowMs: state.nowMs(),
         }),
     );
 
@@ -154,7 +170,7 @@ export async function registerFederationRoutes(
   });
 
   app.post('/api/federation/passport/present', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsed = OccupantPassportV1Schema.safeParse(request.body ?? {});
@@ -166,19 +182,19 @@ export async function registerFederationRoutes(
       });
     }
 
-    await deps.ensureDbMigrated();
+    await state.deps.ensureDbMigrated();
     try {
       const admitted = await withTenantContext(
-        deps.dbPool,
+        state.deps.dbPool,
         {
           workspaceId: principal.workspaceId,
           occupantId: principal.occupantId,
         },
         (tx) =>
-          deps.federationGateway.verifyAndAdmitPassport(
+          state.deps.federationGateway.verifyAndAdmitPassport(
             parsed.data,
             undefined,
-            nowMs(),
+            state.nowMs(),
             { tx },
           ),
       );
@@ -189,7 +205,7 @@ export async function registerFederationRoutes(
   });
 
   app.post('/api/federation/deliverables/import', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsed = DeliverableManifestV1Schema.safeParse(request.body ?? {});
@@ -201,21 +217,21 @@ export async function registerFederationRoutes(
       });
     }
 
-    await deps.ensureDbMigrated();
+    await state.deps.ensureDbMigrated();
     try {
       const deliverable = await withTenantContext(
-        deps.dbPool,
+        state.deps.dbPool,
         {
           workspaceId: principal.workspaceId,
           occupantId: principal.occupantId,
         },
         (tx) =>
-          deps.federationGateway.importDeliverableManifest(
+          state.deps.federationGateway.importDeliverableManifest(
             tx,
             parsed.data,
             principal.workspaceId,
             undefined,
-            nowMs(),
+            state.nowMs(),
             { actorOccupantId: principal.occupantId },
           ),
       );

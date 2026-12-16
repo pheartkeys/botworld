@@ -20,8 +20,16 @@ export interface RegisterSocialRoutesDeps {
   authConfig: WorldAuthConfig;
   calendarService: SocialCalendarService;
   inboxService: UnifiedInboxService;
+  ensureDbMigrated?: () => Promise<void>;
   nowMs?: () => number;
 }
+
+interface SocialRoutesState {
+  deps: RegisterSocialRoutesDeps;
+  nowMs: () => number;
+}
+
+const socialRoutesState = new WeakMap<FastifyInstance, SocialRoutesState>();
 
 const CreateCampaignBodySchema = z.object({
   title: z.string().trim().min(1),
@@ -111,10 +119,28 @@ function sendSocialError(reply: FastifyReply, err: unknown) {
     'statusCode' in err &&
     typeof (err as { statusCode: unknown }).statusCode === 'number'
   ) {
-    const typed = err as { statusCode: number; code?: string; message?: string };
+    const typed = err as {
+      statusCode: number;
+      code?: string;
+      message?: string;
+      approvalRequestId?: string;
+      collarIndicator?: string;
+      a2uiEnvelopes?: unknown;
+      a2uiSurface?: unknown;
+    };
     return reply.code(typed.statusCode).send({
       code: typed.code ?? 'GATEKEEPER_ERROR',
       message: typed.message ?? 'Action blocked by policy gatekeeper',
+      ...(typed.approvalRequestId !== undefined
+        ? { approvalRequestId: typed.approvalRequestId }
+        : {}),
+      ...(typed.collarIndicator !== undefined
+        ? { collarIndicator: typed.collarIndicator }
+        : {}),
+      ...(typed.a2uiEnvelopes !== undefined
+        ? { a2uiEnvelopes: typed.a2uiEnvelopes }
+        : {}),
+      ...(typed.a2uiSurface !== undefined ? { a2uiSurface: typed.a2uiSurface } : {}),
     });
   }
   throw err;
@@ -128,18 +154,27 @@ export async function registerSocialRoutes(
   app: FastifyInstance,
   deps: RegisterSocialRoutesDeps,
 ): Promise<void> {
-  const nowMs = deps.nowMs ?? deps.authConfig.nowMs ?? Date.now;
+  const nextNowMs = deps.nowMs ?? deps.authConfig.nowMs ?? Date.now;
+  const existing = socialRoutesState.get(app);
+  if (existing) {
+    existing.deps = deps;
+    existing.nowMs = nextNowMs;
+    return;
+  }
+
+  const state: SocialRoutesState = { deps, nowMs: nextNowMs };
+  socialRoutesState.set(app, state);
 
   app.get('/api/social/campaigns', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
     return reply.code(200).send({
-      campaigns: deps.calendarService.listCampaigns(principal.workspaceId),
+      campaigns: state.deps.calendarService.listCampaigns(principal.workspaceId),
     });
   });
 
   app.post('/api/social/campaigns', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsed = CreateCampaignBodySchema.safeParse(request.body ?? {});
@@ -151,7 +186,7 @@ export async function registerSocialRoutes(
     }
 
     try {
-      const campaign = deps.calendarService.createCampaignWithVariants({
+      const campaign = state.deps.calendarService.createCampaignWithVariants({
         workspaceId: principal.workspaceId,
         actorOccupantId: principal.occupantId,
         title: parsed.data.title,
@@ -175,7 +210,7 @@ export async function registerSocialRoutes(
   });
 
   app.post('/api/social/campaigns/publish-due', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsed = PublishDueBodySchema.safeParse(request.body ?? {});
@@ -187,8 +222,9 @@ export async function registerSocialRoutes(
     }
 
     try {
-      const receipts = await deps.calendarService.publishDuePosts(
-        parsed.data.nowMs ?? nowMs(),
+      await state.deps.ensureDbMigrated?.();
+      const receipts = await state.deps.calendarService.publishDuePosts(
+        parsed.data.nowMs ?? state.nowMs(),
         {
           workspaceId: principal.workspaceId,
           actorOccupantId: principal.occupantId,
@@ -206,7 +242,7 @@ export async function registerSocialRoutes(
   app.post<{ Params: { variantId: string } }>(
     '/api/social/variants/:variantId/engagement',
     async (request, reply) => {
-      const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+      const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
       if (!principal) return;
 
       const parsed = SocialEngagementMetricsSchema.safeParse(request.body ?? {});
@@ -217,7 +253,7 @@ export async function registerSocialRoutes(
         });
       }
 
-      const ownsVariant = deps.calendarService
+      const ownsVariant = state.deps.calendarService
         .listCampaigns(principal.workspaceId)
         .some((c) => c.variants.some((v) => v.id === request.params.variantId));
       if (!ownsVariant) {
@@ -228,7 +264,7 @@ export async function registerSocialRoutes(
       }
 
       try {
-        const engagementScore = deps.calendarService.recordEngagement(
+        const engagementScore = state.deps.calendarService.recordEngagement(
           request.params.variantId,
           parsed.data,
         );
@@ -243,7 +279,7 @@ export async function registerSocialRoutes(
   );
 
   app.post('/api/social/auto-repost/evaluate', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
 
     const parsed = EvaluateAutoRepostBodySchema.safeParse(request.body ?? {});
@@ -255,8 +291,9 @@ export async function registerSocialRoutes(
     }
 
     try {
-      const receipts = await deps.calendarService.evaluateAutoReposts({
-        nowMs: parsed.data.nowMs ?? nowMs(),
+      await state.deps.ensureDbMigrated?.();
+      const receipts = await state.deps.calendarService.evaluateAutoReposts({
+        nowMs: parsed.data.nowMs ?? state.nowMs(),
         weather: parsed.data.weather,
         workspaceId: principal.workspaceId,
         ...(parsed.data.approvalGrantId
@@ -270,25 +307,26 @@ export async function registerSocialRoutes(
   });
 
   app.get('/api/social/inbox', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
     return reply.code(200).send({
-      messages: deps.inboxService.listMessages(principal.workspaceId),
-      mailReplies: deps.inboxService.listMailReplies(principal.workspaceId),
+      messages: state.deps.inboxService.listMessages(principal.workspaceId),
+      mailReplies: state.deps.inboxService.listMailReplies(principal.workspaceId),
     });
   });
 
   app.post('/api/social/inbox/sync', async (request, reply) => {
-    const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+    const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
     if (!principal) return;
-    const ingested = await deps.inboxService.syncAllPlatforms(principal.workspaceId);
+    await state.deps.ensureDbMigrated?.();
+    const ingested = await state.deps.inboxService.syncAllPlatforms(principal.workspaceId);
     return reply.code(200).send({ ingested });
   });
 
   app.post<{ Params: { threadId: string } }>(
     '/api/social/inbox/:threadId/reply',
     async (request, reply) => {
-      const principal = await requireWorkspacePrincipal(request, reply, deps.authConfig);
+      const principal = await requireWorkspacePrincipal(request, reply, state.deps.authConfig);
       if (!principal) return;
 
       const parsed = ReplyBodySchema.safeParse(request.body ?? {});
@@ -300,7 +338,8 @@ export async function registerSocialRoutes(
       }
 
       try {
-        const message = await deps.inboxService.replyToMessage({
+        await state.deps.ensureDbMigrated?.();
+        const message = await state.deps.inboxService.replyToMessage({
           workspaceId: principal.workspaceId,
           threadId: request.params.threadId,
           actorOccupantId: principal.occupantId,
@@ -309,7 +348,7 @@ export async function registerSocialRoutes(
           ...(parsed.data.approvalGrantId
             ? { approvalGrantId: parsed.data.approvalGrantId }
             : {}),
-          nowMs: nowMs(),
+          nowMs: state.nowMs(),
         });
         return reply.code(201).send(message);
       } catch (err) {

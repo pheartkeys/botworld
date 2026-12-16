@@ -34,6 +34,7 @@ export interface RegisterOutboundRoutesDeps {
   verifier: EmailVerificationService;
   outboundGate: OutboundGateValidator;
   mailRegistry: MailTransportRegistry;
+  ensureDbMigrated?: () => Promise<void>;
   gatekeeper?: {
     authorizeOrThrow(input: {
       workspaceId: string;
@@ -318,6 +319,7 @@ export async function registerOutboundRoutes(
 
     if (deps.gatekeeper) {
       try {
+        await deps.ensureDbMigrated?.();
         await deps.gatekeeper.authorizeOrThrow({
           workspaceId: principal.workspaceId,
           actorOccupantId: principal.occupantId,
@@ -326,13 +328,31 @@ export async function registerOutboundRoutes(
           approvalGrantId: parsed.data.approvalGrantId,
         });
       } catch (err) {
-        const status =
-          (err as { statusCode?: number } | null)?.statusCode ?? 403;
-        const code =
-          (err as { code?: string } | null)?.code ?? 'APPROVAL_REQUIRED';
+        const typed = err as {
+          statusCode?: number;
+          code?: string;
+          approvalRequestId?: string;
+          collarIndicator?: string;
+          a2uiEnvelopes?: unknown;
+          a2uiSurface?: unknown;
+        } | null;
+        const status = typed?.statusCode ?? 403;
+        const code = typed?.code ?? 'APPROVAL_REQUIRED';
         return reply.code(status).send({
           code,
           message: err instanceof Error ? err.message : 'Authorization failed',
+          ...(typed?.approvalRequestId !== undefined
+            ? { approvalRequestId: typed.approvalRequestId }
+            : {}),
+          ...(typed?.collarIndicator !== undefined
+            ? { collarIndicator: typed.collarIndicator }
+            : {}),
+          ...(typed?.a2uiEnvelopes !== undefined
+            ? { a2uiEnvelopes: typed.a2uiEnvelopes }
+            : {}),
+          ...(typed?.a2uiSurface !== undefined
+            ? { a2uiSurface: typed.a2uiSurface }
+            : {}),
         });
       }
     }
@@ -409,6 +429,7 @@ export async function registerOutboundRoutes(
       });
     }
 
+    await deps.ensureDbMigrated?.();
     const replies = await deps.mailRegistry.syncReplies(
       parsed.data.provider,
       principal.workspaceId,
@@ -463,6 +484,7 @@ export async function registerOutboundRoutes(
           readSingleHeader(request.headers['svix-signature']);
 
         try {
+          await deps.ensureDbMigrated?.();
           const result = await deps.mailRegistry.handleWebhook({
             provider,
             rawBody,

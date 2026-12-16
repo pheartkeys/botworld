@@ -194,6 +194,9 @@ describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
       'amenities.list',
       'deliverables.inspect',
       'civic.propose',
+      'commons.search',
+      'federation.present_passport',
+      'federation.transfer_deliverable',
     ]);
 
     const agent77Token = app.world.issueAgentSessionToken({

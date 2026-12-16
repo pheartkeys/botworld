@@ -1,3 +1,4 @@
+import type { DbPool } from '@botworld/db';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
@@ -5,6 +6,7 @@ import {
   PaidAdsGuardError,
   PaidAdsSandboxAdapter,
 } from '../ads/paid-ads-sandbox.js';
+import type { GatekeeperService } from '../gatekeeper/gatekeeper-service.js';
 import {
   authenticateRequest,
   readSingleHeader,
@@ -15,6 +17,9 @@ import {
 export interface RegisterAdsRoutesDeps {
   authConfig: WorldAuthConfig;
   adsAdapter: PaidAdsSandboxAdapter;
+  gatekeeper?: GatekeeperService;
+  dbPool?: DbPool;
+  ensureDbMigrated?: () => Promise<void>;
   enableLiveMutations?: boolean;
 }
 
@@ -220,11 +225,35 @@ export async function registerAdsRoutes(
       }
 
       try {
+        let effectiveApprovalGrantId = parsed.data.approvalGrantId;
+        if (
+          serverLiveMutationsEnabled &&
+          principal.kind === 'HUMAN_USER' &&
+          deps.gatekeeper
+        ) {
+          await deps.ensureDbMigrated?.();
+          const authOutcome = await deps.gatekeeper.authorizeOrThrow({
+            workspaceId: principal.workspaceId,
+            actorOccupantId: principal.occupantId,
+            actionKey: 'Ads.ApplyLiveMutation',
+            spendCredits: Math.max(
+              0,
+              Math.round(Math.abs(proposal.dailyBudgetDeltaCents) / 100),
+            ),
+            summary: `Apply paid ads mutation ${proposal.action} on ${proposal.targetId}`,
+            ...(effectiveApprovalGrantId
+              ? { approvalGrantId: effectiveApprovalGrantId }
+              : {}),
+            nowMs: nowMs(),
+          });
+          effectiveApprovalGrantId = authOutcome.grantId ?? effectiveApprovalGrantId;
+        }
+
         const receipt = await deps.adsAdapter.applyProposal({
           proposal,
           confirmPlanHash: parsed.data.confirmPlanHash,
           actorKind: principal.kind,
-          approvalGrantId: parsed.data.approvalGrantId,
+          approvalGrantId: effectiveApprovalGrantId,
           // Never allow request body to override Phase-1 server live-mutation guard
           enableLiveMutations: serverLiveMutationsEnabled,
           nowMs: nowMs(),
@@ -235,6 +264,38 @@ export async function registerAdsRoutes(
           return reply
             .code(err.statusCode)
             .send({ code: err.code, message: err.message });
+        }
+        if (
+          err &&
+          typeof err === 'object' &&
+          'statusCode' in err &&
+          typeof (err as { statusCode: unknown }).statusCode === 'number'
+        ) {
+          const typed = err as {
+            statusCode: number;
+            code?: string;
+            message?: string;
+            approvalRequestId?: string;
+            collarIndicator?: string;
+            a2uiEnvelopes?: unknown;
+            a2uiSurface?: unknown;
+          };
+          return reply.code(typed.statusCode).send({
+            code: typed.code ?? 'APPROVAL_REQUIRED',
+            message: typed.message ?? 'Paid ads live mutation requires approval',
+            ...(typed.approvalRequestId !== undefined
+              ? { approvalRequestId: typed.approvalRequestId }
+              : {}),
+            ...(typed.collarIndicator !== undefined
+              ? { collarIndicator: typed.collarIndicator }
+              : {}),
+            ...(typed.a2uiEnvelopes !== undefined
+              ? { a2uiEnvelopes: typed.a2uiEnvelopes }
+              : {}),
+            ...(typed.a2uiSurface !== undefined
+              ? { a2uiSurface: typed.a2uiSurface }
+              : {}),
+          });
         }
         throw err;
       }
