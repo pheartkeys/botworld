@@ -145,6 +145,12 @@ export function FlowBlueprintBuilder({
     if (selectedNodeId === nodeId) {
       setSelectedNodeId(nextNodes[0]?.id ?? null);
     }
+    if (edgeFromId === nodeId || !nextNodes.some((n) => n.id === edgeFromId)) {
+      setEdgeFromId(nextNodes[0]?.id ?? '');
+    }
+    if (edgeToId === nodeId || !nextNodes.some((n) => n.id === edgeToId)) {
+      setEdgeToId(nextNodes[1]?.id ?? nextNodes[0]?.id ?? '');
+    }
     setDagError(null);
   };
 

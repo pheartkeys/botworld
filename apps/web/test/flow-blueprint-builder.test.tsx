@@ -171,5 +171,20 @@ describe('Unified FlowBlueprintBuilder (Sales Funnel Puck Blocks + Operational P
     expect(screen.getByRole('button', { name: /\+ Add Bot Execution/i })).toBeDefined();
     expect(screen.getByRole('button', { name: /\+ Add SLA Timer Gate/i })).toBeDefined();
     expect(screen.getByRole('button', { name: /\+ Add Deliverable Handoff/i })).toBeDefined();
+
+    // Add a 3rd node, select Edge From = n2 & Edge To = n3, then remove n2 and verify Edge From resets to n1 and Edge To stays valid (n3)
+    fireEvent.click(screen.getByRole('button', { name: /\+ Add Deliverable Handoff/i }));
+    fireEvent.change(screen.getByLabelText(/Edge From/i), { target: { value: 'n2' } });
+    fireEvent.change(screen.getByLabelText(/Edge To/i), { target: { value: 'n3' } });
+    fireEvent.click(screen.getByRole('button', { name: /Remove n2/i }));
+    expect((screen.getByLabelText(/Edge From/i) as HTMLSelectElement).value).toBe('n1');
+    expect((screen.getByLabelText(/Edge To/i) as HTMLSelectElement).value).toBe('n3');
+    fireEvent.click(screen.getByRole('button', { name: /Link Stage/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Save Blueprint/i }));
+    expect(onSave).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        edges: [{ fromNodeId: 'n1', toNodeId: 'n3' }],
+      }),
+    );
   });
 });

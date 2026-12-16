@@ -1050,7 +1050,16 @@ export function App({
         !event.metaKey &&
         !event.altKey
       ) {
-        if (paletteOpen || isEditableEventTarget(event.target)) {
+        const insideDialog =
+          typeof Element !== 'undefined' &&
+          event.target instanceof Element &&
+          Boolean(event.target.closest('[role="dialog"], [aria-modal="true"]'));
+        if (
+          paletteOpen ||
+          activeOverlay !== 'NONE' ||
+          insideDialog ||
+          isEditableEventTarget(event.target)
+        ) {
           return;
         }
         event.preventDefault();
@@ -1846,7 +1855,12 @@ export function App({
             justifyContent: 'center',
           }}
         >
-          <div style={{ width: 'min(1100px, 96vw)' }}>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Flow Blueprint Builder"
+            style={{ width: 'min(1100px, 96vw)' }}
+          >
             <FlowBlueprintBuilder
               initialBlueprint={activeBlueprint}
               onSaveBlueprint={(bp) => {
@@ -2066,7 +2080,12 @@ export function App({
             justifyContent: 'center',
           }}
         >
-          <div style={{ width: 'min(1320px, 97vw)' }}>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Kanban CRM Board"
+            style={{ width: 'min(1320px, 97vw)' }}
+          >
             <KanbanCrmBoard
               board={crmBoard}
               onMoveStage={handleMoveCrmStage}

@@ -253,4 +253,72 @@ describe('3D Blueprint Boulevard Showrooms, FlowBlueprintExperimentCard & Kanban
       ),
     ).toBeDefined();
   });
+
+  it('guards Tab workstation toggle while any modal or drawer overlay is open', () => {
+    render(<App />);
+
+    // 1. CITY_HALL drawer
+    fireEvent.click(screen.getByTestId('open-city-hall-btn'));
+    const drawer = screen.getByTestId('city-hall-treaty-drawer');
+    const voteBtn = within(drawer).getAllByRole('button', { name: /Vote For/i })[0];
+    fireEvent.keyDown(voteBtn, { key: 'Tab' });
+    expect(screen.queryByText(/Workstation Mode/i)).toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 2. FLOW_BUILDER modal (role="dialog" + aria-modal="true")
+    fireEvent.click(screen.getByTestId('open-flow-builder-btn'));
+    const flowDialog = screen.getByRole('dialog', { name: /Flow Blueprint Builder/i });
+    const saveBtn = within(flowDialog).getByRole('button', { name: /Save Blueprint/i });
+    fireEvent.keyDown(saveBtn, { key: 'Tab' });
+    expect(screen.queryByText(/Workstation Mode/i)).toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 3. BOULEVARD modal
+    fireEvent.click(screen.getByTestId('open-boulevard-btn'));
+    const blvdModal = screen.getByTestId('boulevard-showroom-modal');
+    const forkBtn = within(blvdModal).getByRole('button', { name: /Fork Blueprint/i });
+    fireEvent.keyDown(forkBtn, { key: 'Tab' });
+    expect(screen.queryByText(/Workstation Mode/i)).toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 4. CRM modal (role="dialog" + aria-modal="true")
+    fireEvent.click(screen.getByTestId('open-crm-btn'));
+    const crmDialog = screen.getByRole('dialog', { name: /Kanban CRM Board/i });
+    const closeCrmBtn = within(crmDialog).getByRole('button', { name: /Close/i });
+    fireEvent.keyDown(closeCrmBtn, { key: 'Tab' });
+    expect(screen.queryByText(/Workstation Mode/i)).toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // After closing overlays, Tab toggles Workstation Mode normally
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(screen.getByText(/Workstation Mode/i)).toBeDefined();
+  });
+
+  it('shows distinct Variant B sampleSize when Variant A is winningVariantId', () => {
+    const expStream = buildFlowExperimentSurface('surf-exp-var-a-wins', {
+      blueprintId: 'bp-var-a',
+      domain: 'SALES_FUNNEL',
+      recommendation: 'WINNER_READY',
+      winningVariantId: 'var-a',
+      confidence01: 0.96,
+      variants: [
+        {
+          variantId: 'var-a',
+          name: 'Control Hero A',
+          sampleSize: 42,
+          funnelMetrics: { cvr: 0.32, aovCents: 9900 },
+        },
+        {
+          variantId: 'var-b',
+          name: 'Challenger Hero B',
+          sampleSize: 17,
+          funnelMetrics: { cvr: 0.14, aovCents: 4900 },
+        },
+      ],
+    });
+
+    render(<A2uiSurfaceRenderer envelopes={expStream} onAction={vi.fn()} />);
+    expect(screen.getByText('42 runs')).toBeDefined();
+    expect(screen.getByText('17 runs')).toBeDefined();
+  });
 });

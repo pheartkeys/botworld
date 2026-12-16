@@ -733,10 +733,15 @@ function FlowBlueprintExperimentCardView({
 }): React.JSX.Element {
   const recLabel = formatRecommendationLabel(props.recommendation);
   const variantASample = props.variants?.[0]?.sampleSize;
+  const winnerIdx =
+    props.variants && props.winningVariantId !== undefined
+      ? props.variants.findIndex((v) => v.variantId === props.winningVariantId)
+      : -1;
   const variantBSample =
     props.variants && props.variants.length > 0
-      ? (props.variants.find((v) => v.variantId === props.winningVariantId)?.sampleSize ??
-          props.variants[1]?.sampleSize)
+      ? (winnerIdx > 1
+          ? props.variants[winnerIdx]?.sampleSize
+          : props.variants[1]?.sampleSize)
       : undefined;
 
   return (
