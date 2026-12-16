@@ -207,12 +207,41 @@ const DeliverablesInspectArgsSchema = z.object({
 });
 
 const CivicProposeArgsSchema = z.object({
+  occupantId: z.string().trim().min(1).optional(),
   title: z.string().trim().min(1).max(140),
   summary: z.string().trim().min(1).max(2000),
   zone: ZoneKindSchema.default('THIRD_PLACE_COMMONS'),
   chunkX: z.number().int().optional(),
   chunkZ: z.number().int().optional(),
 });
+
+function resolveAuthenticatedMutatingOccupant(
+  caller: McpCallerContext | undefined,
+  requestedOccupantId?: string,
+): { ok: true; occupantId: string } | { ok: false; error: McpToolCallResult } {
+  const callerOccupantId = caller?.occupantId?.trim();
+  if (!callerOccupantId) {
+    return {
+      ok: false,
+      error: formatErrorResult('AUTHENTICATION_REQUIRED', {
+        message:
+          'Mutating plaza and civic tools require an authenticated occupant principal.',
+      }),
+    };
+  }
+  if (
+    requestedOccupantId !== undefined &&
+    requestedOccupantId !== callerOccupantId
+  ) {
+    return {
+      ok: false,
+      error: formatErrorResult('UNAUTHORIZED_OCCUPANT', {
+        message: `Authenticated caller "${callerOccupantId}" cannot impersonate occupant "${requestedOccupantId}".`,
+      }),
+    };
+  }
+  return { ok: true, occupantId: callerOccupantId };
+}
 
 function formatOkResult(payload: Record<string, unknown>): McpToolCallResult {
   return {
@@ -328,6 +357,7 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
       inputSchema: {
         type: 'object',
         properties: {
+          occupantId: { type: 'string' },
           title: { type: 'string' },
           summary: { type: 'string' },
           zone: { type: 'string', enum: [...ZONE_KINDS] },
@@ -391,18 +421,15 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
               message: parsed.error.issues.map((i) => i.message).join('; '),
             });
           }
-          if (
-            caller?.occupantId &&
-            parsed.data.occupantId !== undefined &&
-            parsed.data.occupantId !== caller.occupantId
-          ) {
-            return formatErrorResult('UNAUTHORIZED_OCCUPANT', {
-              message: `Authenticated caller "${caller.occupantId}" cannot impersonate occupant "${parsed.data.occupantId}".`,
-            });
+          const authOcc = resolveAuthenticatedMutatingOccupant(
+            caller,
+            parsed.data.occupantId,
+          );
+          if (!authOcc.ok) {
+            return authOcc.error;
           }
 
-          const occupantId =
-            caller?.occupantId ?? parsed.data.occupantId ?? 'mcp-agent-visitor';
+          const occupantId = authOcc.occupantId;
           const displayName = sanitizeUntrustedText(
             parsed.data.displayName ?? caller?.displayName ?? occupantId,
           ) || occupantId;
@@ -439,18 +466,15 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
             });
           }
 
-          if (
-            caller?.occupantId &&
-            parsed.data.occupantId !== undefined &&
-            parsed.data.occupantId !== caller.occupantId
-          ) {
-            return formatErrorResult('UNAUTHORIZED_OCCUPANT', {
-              message: `Authenticated caller "${caller.occupantId}" cannot impersonate occupant "${parsed.data.occupantId}".`,
-            });
+          const authOcc = resolveAuthenticatedMutatingOccupant(
+            caller,
+            parsed.data.occupantId,
+          );
+          if (!authOcc.ok) {
+            return authOcc.error;
           }
 
-          const occupantId =
-            caller?.occupantId ?? parsed.data.occupantId ?? 'mcp-agent-visitor';
+          const occupantId = authOcc.occupantId;
           const scan = scanPublicWriteForSecretsOrPii(parsed.data.message);
           if (!scan.safe) {
             await deps.onBlockedPublicWrite?.({
@@ -579,7 +603,15 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
             });
           }
 
-          const proposerOccupantId = caller?.occupantId ?? 'mcp-agent-visitor';
+          const authOcc = resolveAuthenticatedMutatingOccupant(
+            caller,
+            parsed.data.occupantId,
+          );
+          if (!authOcc.ok) {
+            return authOcc.error;
+          }
+
+          const proposerOccupantId = authOcc.occupantId;
           const combinedScan = scanPublicWriteForSecretsOrPii(
             `${parsed.data.title}\n${parsed.data.summary}`,
           );

@@ -236,6 +236,93 @@ describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
     expect(lookRes.statusCode).toBe(200);
     expect(lookRes.json().result.structuredContent.occupantCount).toBe(1);
 
+    // Seed "seed-1" via authenticated session, then verify anonymous POST /mcp callers cannot hijack or impersonate "seed-1"
+    const seedToken = app.world.issueAgentSessionToken({
+      occupantId: 'seed-1',
+      kind: 'WORKSPACE_BOT',
+    });
+    const seedMove = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${seedToken}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 'seed-move',
+        method: 'tools/call',
+        params: {
+          name: 'plaza.move',
+          arguments: { x: 15, z: 25, rotY: 0.25 },
+        },
+      },
+    });
+    expect(seedMove.statusCode).toBe(200);
+
+    const anonHijackMove = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      payload: {
+        jsonrpc: '2.0',
+        id: 'anon-move-hijack',
+        method: 'tools/call',
+        params: {
+          name: 'plaza.move',
+          arguments: { occupantId: 'seed-1', x: -500, z: -500 },
+        },
+      },
+    });
+    expect(anonHijackMove.statusCode).toBe(401);
+    expect(app.world.shardRouter.getOccupant('seed-1')?.x).toBe(15);
+    expect(app.world.shardRouter.getOccupant('seed-1')?.z).toBe(25);
+
+    const anonHijackSignal = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      payload: {
+        jsonrpc: '2.0',
+        id: 'anon-signal-hijack',
+        method: 'tools/call',
+        params: {
+          name: 'plaza.post_signal',
+          arguments: { occupantId: 'seed-1', message: 'Forged post from seed-1' },
+        },
+      },
+    });
+    expect(anonHijackSignal.statusCode).toBe(401);
+
+    const anonHijackPropose = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      payload: {
+        jsonrpc: '2.0',
+        id: 'anon-propose-hijack',
+        method: 'tools/call',
+        params: {
+          name: 'civic.propose',
+          arguments: { title: 'Anon Plaza Edit', summary: 'Should require auth' },
+        },
+      },
+    });
+    expect(anonHijackPropose.statusCode).toBe(401);
+    expect(app.world.civicProposals).toHaveLength(0);
+
+    // Authenticated agent-77 trying to impersonate seed-1 via arguments.occupantId -> 403
+    const authedHijackMove = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${agent77Token}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 'authed-move-hijack',
+        method: 'tools/call',
+        params: {
+          name: 'plaza.move',
+          arguments: { occupantId: 'seed-1', x: -500, z: -500 },
+        },
+      },
+    });
+    expect(authedHijackMove.statusCode).toBe(403);
+    expect(app.world.shardRouter.getOccupant('seed-1')?.x).toBe(15);
+
     await app.close();
   });
 

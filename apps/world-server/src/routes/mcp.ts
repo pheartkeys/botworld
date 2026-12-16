@@ -148,6 +148,12 @@ async function resolveMcpAuthContext(
   };
 }
 
+const MUTATING_OCCUPANT_TOOLS = new Set([
+  'plaza.move',
+  'plaza.post_signal',
+  'civic.propose',
+]);
+
 function checkTenantGatedToolHttpAuth(
   rawMsg: unknown,
   authenticated: boolean,
@@ -159,11 +165,50 @@ function checkTenantGatedToolHttpAuth(
   const params = isPlainObject(rawMsg.params) ? rawMsg.params : null;
   const toolName =
     params && typeof params.name === 'string' ? params.name.trim() : '';
+  const id = extractMessageId(rawMsg);
+  const rawArgs = isPlainObject(params?.arguments) ? params.arguments : {};
+
+  if (MUTATING_OCCUPANT_TOOLS.has(toolName)) {
+    if (!authenticated || !principal || !principal.occupantId.trim()) {
+      return {
+        statusCode: 401,
+        response: buildJsonRpcError(
+          id,
+          -32001,
+          `Authentication required for ${toolName}`,
+          { code: 'AUTHENTICATION_REQUIRED' },
+        ),
+      };
+    }
+
+    const requestedOccupantId =
+      typeof rawArgs.occupantId === 'string'
+        ? rawArgs.occupantId.trim()
+        : undefined;
+
+    if (
+      requestedOccupantId !== undefined &&
+      requestedOccupantId.length > 0 &&
+      requestedOccupantId !== principal.occupantId
+    ) {
+      return {
+        statusCode: 403,
+        response: buildJsonRpcError(
+          id,
+          -32003,
+          `Authenticated principal "${principal.occupantId}" cannot impersonate occupant "${requestedOccupantId}"`,
+          { code: 'UNAUTHORIZED_OCCUPANT' },
+        ),
+      };
+    }
+
+    return null;
+  }
+
   if (toolName !== 'deliverables.inspect') {
     return null;
   }
 
-  const id = extractMessageId(rawMsg);
   if (!authenticated || !principal) {
     return {
       statusCode: 401,
@@ -176,7 +221,6 @@ function checkTenantGatedToolHttpAuth(
     };
   }
 
-  const rawArgs = isPlainObject(params?.arguments) ? params.arguments : {};
   const requestedWorkspaceId =
     typeof rawArgs.workspaceId === 'string'
       ? rawArgs.workspaceId.trim()

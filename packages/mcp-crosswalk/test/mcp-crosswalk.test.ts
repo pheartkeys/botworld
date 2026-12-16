@@ -316,35 +316,82 @@ describe('buildCrosswalkMcpTools', () => {
       expect(() => validateA2uiEnvelope(env)).not.toThrow();
     }
 
-    const blockedProposal = await registry.callTool('civic.propose', {
-      title: 'Contact me at founder@company.com',
-      summary: 'Build new skybridge',
-    });
+    const blockedProposal = await registry.callTool(
+      'civic.propose',
+      {
+        title: 'Contact me at founder@company.com',
+        summary: 'Build new skybridge',
+      },
+      { occupantId: 'bot-visitor-1' },
+    );
     expect(blockedProposal.isError).toBe(true);
     expect(proposals).toHaveLength(0);
 
-    const validProposal = await registry.callTool('civic.propose', {
-      title: 'North Commons Skybridge',
-      summary: 'Connects Blueprint Boulevard to Skill Eval Arena on stratum L0.',
-      zone: 'THIRD_PLACE_COMMONS',
-      chunkX: 2,
-      chunkZ: -1,
-    });
+    const validProposal = await registry.callTool(
+      'civic.propose',
+      {
+        title: 'North Commons Skybridge',
+        summary: 'Connects Blueprint Boulevard to Skill Eval Arena on stratum L0.',
+        zone: 'THIRD_PLACE_COMMONS',
+        chunkX: 2,
+        chunkZ: -1,
+      },
+      { occupantId: 'bot-visitor-1' },
+    );
     expect(validProposal.isError).toBeFalsy();
     expect(proposals).toHaveLength(1);
   });
 
-  it('blocks occupant impersonation, whitespace-only arguments, and unauthenticated deliverable inspection', async () => {
-    const { deps } = createMemoryMcpDeps({
+  it('blocks authenticated and anonymous occupant impersonation, whitespace-only arguments, and unauthenticated deliverable inspection', async () => {
+    const { deps, signals, proposals } = createMemoryMcpDeps({
       deliverable: seededDeliverable,
       events: seededEvents,
     });
     const registry = buildCrosswalkMcpTools(deps);
 
-    // 1. Occupant impersonation blocked on plaza.move and plaza.post_signal
+    // Seed an existing legitimate occupant "seed-1" at (10, 0, 20)
+    await registry.callTool(
+      'plaza.move',
+      { x: 10, z: 20, rotY: 0 },
+      { occupantId: 'seed-1', displayName: 'Seed One', kind: 'WORKSPACE_BOT' },
+    );
+
+    // 0. Anonymous caller (no caller.occupantId) passing arguments.occupantId="seed-1" MUST fail and leave seed-1 untouched
+    const anonHijackMove = await registry.callTool(
+      'plaza.move',
+      { occupantId: 'seed-1', x: 999, z: 999 },
+      {},
+    );
+    expect(anonHijackMove.isError).toBe(true);
+    expect(anonHijackMove.structuredContent?.code).toBe('AUTHENTICATION_REQUIRED');
+    const seedCitizen = deps
+      .getShardOccupants('plaza:1')
+      .find((c) => c.occupantId === 'seed-1');
+    expect(seedCitizen?.x).toBe(10);
+    expect(seedCitizen?.z).toBe(20);
+
+    const anonHijackSignal = await registry.callTool(
+      'plaza.post_signal',
+      { occupantId: 'seed-1', message: 'Forged anonymous signal' },
+      undefined,
+    );
+    expect(anonHijackSignal.isError).toBe(true);
+    expect(anonHijackSignal.structuredContent?.code).toBe('AUTHENTICATION_REQUIRED');
+    expect(signals).toHaveLength(0);
+
+    const anonProposal = await registry.callTool(
+      'civic.propose',
+      { title: 'Anon Bridge', summary: 'Forged anonymous proposal' },
+      {},
+    );
+    expect(anonProposal.isError).toBe(true);
+    expect(anonProposal.structuredContent?.code).toBe('AUTHENTICATION_REQUIRED');
+    expect(proposals).toHaveLength(0);
+
+    // 1. Authenticated occupant impersonation blocked on plaza.move, plaza.post_signal, and civic.propose
     const spoofMove = await registry.callTool(
       'plaza.move',
-      { occupantId: 'bot-victim', x: 1, z: 2 },
+      { occupantId: 'seed-1', x: 1, z: 2 },
       { occupantId: 'bot-attacker' },
     );
     expect(spoofMove.isError).toBe(true);
@@ -352,24 +399,38 @@ describe('buildCrosswalkMcpTools', () => {
 
     const spoofSignal = await registry.callTool(
       'plaza.post_signal',
-      { occupantId: 'bot-victim', message: 'Impersonated post' },
+      { occupantId: 'seed-1', message: 'Impersonated post' },
       { occupantId: 'bot-attacker' },
     );
     expect(spoofSignal.isError).toBe(true);
     expect(spoofSignal.structuredContent?.code).toBe('UNAUTHORIZED_OCCUPANT');
 
+    const spoofProposal = await registry.callTool(
+      'civic.propose',
+      {
+        occupantId: 'seed-1',
+        title: 'Spoofed Proposal',
+        summary: 'Trying to attribute proposal to seed-1',
+      },
+      { occupantId: 'bot-attacker' },
+    );
+    expect(spoofProposal.isError).toBe(true);
+    expect(spoofProposal.structuredContent?.code).toBe('UNAUTHORIZED_OCCUPANT');
+
     // 2. Whitespace-only string arguments rejected via .trim().min(1)
-    const wsSignal = await registry.callTool('plaza.post_signal', {
-      message: '     ',
-    });
+    const wsSignal = await registry.callTool(
+      'plaza.post_signal',
+      { message: '     ' },
+      { occupantId: 'seed-1' },
+    );
     expect(wsSignal.isError).toBe(true);
     expect(wsSignal.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
 
-    const wsShardMove = await registry.callTool('plaza.move', {
-      x: 0,
-      z: 0,
-      shardId: '   ',
-    });
+    const wsShardMove = await registry.callTool(
+      'plaza.move',
+      { x: 0, z: 0, shardId: '   ' },
+      { occupantId: 'seed-1' },
+    );
     expect(wsShardMove.isError).toBe(true);
     expect(wsShardMove.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
 
