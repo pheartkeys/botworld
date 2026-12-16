@@ -188,24 +188,100 @@ describe('PostgreSQL FORCE RLS + Inter-Company Collaboration Treaties', () => {
     );
     expect(stillHiddenPrivate).toBeNull();
 
-    // Unrelated workspace C still sees 0 rows
+    // Unrelated workspace C still sees 0 rows and cannot update shared deliverable
     const leakedToThirdParty = await withTenantContext(pool, { workspaceId: wsC }, (tx) =>
       DeliverablesRepo.getDeliverableByCode(tx, dlv.code),
     );
     expect(leakedToThirdParty).toBeNull();
-
-    // Partner workspace B has read-only treaty visibility on deliverables and cannot overwrite wsA's deliverable stage directly
     await expect(
-      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+      withTenantContext(pool, { workspaceId: wsC }, (tx) =>
         DeliverablesRepo.updateDeliverableStage(tx, {
           id: dlv.id,
           toStage: 'IN_PRODUCTION',
-          stageEnteredAtMs: Date.now(),
+          stageEnteredAtMs: 3_000,
         }),
       ),
     ).rejects.toThrow();
 
-    // Legitimate JV partner wsB CAN append a multi-company custody event attributed to wsB while treaty is ACTIVE (Important #2)
+    // Partner workspace B still cannot update unshared privateDlv in wsA
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        DeliverablesRepo.updateDeliverableStage(tx, {
+          id: privateDlv.id,
+          toStage: 'IN_PRODUCTION',
+          stageEnteredAtMs: 3_000,
+        }),
+      ),
+    ).rejects.toThrow();
+
+    // Active JV partner wsB CANNOT hijack deliverable ownership (workspace_id), code, created_at_ms, or title
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        tx.query(`UPDATE deliverables SET workspace_id = $2::uuid WHERE id = $1::uuid`, [
+          dlv.id,
+          wsB,
+        ]),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        tx.query(`UPDATE deliverables SET code = 'DLV-HIJACK' WHERE id = $1::uuid`, [dlv.id]),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        tx.query(`UPDATE deliverables SET created_at_ms = 99999 WHERE id = $1::uuid`, [dlv.id]),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        tx.query(`UPDATE deliverables SET title = 'Tampered Title' WHERE id = $1::uuid`, [dlv.id]),
+      ),
+    ).rejects.toThrow();
+
+    // Active JV partner wsB CANNOT spoof owner wsA's workspaceId on a custody event, and wsA CANNOT spoof untreatied wsC
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        DeliverablesRepo.insertCustodyEvent(tx, {
+          deliverableId: dlv.id,
+          workspaceId: wsA,
+          occupantId: 'spoofing-bot-b',
+          fromStage: 'BRIEFED',
+          toStage: 'IN_PRODUCTION',
+          activeCycleMs: 100,
+          queueWaitMs: 0,
+          utilityUnits: 1,
+          createdAtMs: 2_500,
+        }),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      withTenantContext(pool, { workspaceId: wsA }, (tx) =>
+        DeliverablesRepo.insertCustodyEvent(tx, {
+          deliverableId: dlv.id,
+          workspaceId: wsC,
+          occupantId: 'untreatied-bot-c',
+          fromStage: 'BRIEFED',
+          toStage: 'IN_PRODUCTION',
+          activeCycleMs: 100,
+          queueWaitMs: 0,
+          utilityUnits: 1,
+          createdAtMs: 2_500,
+        }),
+      ),
+    ).rejects.toThrow();
+
+    // Legitimate active JV partner wsB CAN advance stage + append custody event attributed to wsB while treaty is ACTIVE
+    const partnerAdvanced = await withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+      DeliverablesRepo.updateDeliverableStage(tx, {
+        id: dlv.id,
+        toStage: 'IN_PRODUCTION',
+        stageEnteredAtMs: 3_000,
+      }),
+    );
+    expect(partnerAdvanced.stage).toBe('IN_PRODUCTION');
+    expect(partnerAdvanced.workspaceId).toBe(wsA);
+
     const partnerCustody = await withTenantContext(pool, { workspaceId: wsB }, (tx) =>
       DeliverablesRepo.insertCustodyEvent(tx, {
         deliverableId: dlv.id,
@@ -221,7 +297,23 @@ describe('PostgreSQL FORCE RLS + Inter-Company Collaboration Treaties', () => {
     );
     expect(partnerCustody.workspaceId).toBe(wsB);
 
-    // Revoking the treaty immediately closes cross-workspace visibility
+    // Owner wsA can ALSO record a JV custody step attributed to active partner wsB inside wsA's embassy transaction
+    const embassyPartnerCustody = await withTenantContext(pool, { workspaceId: wsA }, (tx) =>
+      DeliverablesRepo.insertCustodyEvent(tx, {
+        deliverableId: dlv.id,
+        workspaceId: wsB,
+        occupantId: 'embassy-visiting-bot-b',
+        fromStage: 'IN_PRODUCTION',
+        toStage: 'ASSEMBLED',
+        activeCycleMs: 300,
+        queueWaitMs: 100,
+        utilityUnits: 1,
+        createdAtMs: 3_400,
+      }),
+    );
+    expect(embassyPartnerCustody.workspaceId).toBe(wsB);
+
+    // Revoking the treaty immediately closes cross-workspace visibility, stage updates, and partner custody inserts
     await withTenantContext(pool, { workspaceId: wsA }, (tx) =>
       TreatiesRepo.revokeTreaty(tx, treaty.id),
     );
@@ -229,12 +321,51 @@ describe('PostgreSQL FORCE RLS + Inter-Company Collaboration Treaties', () => {
       DeliverablesRepo.getDeliverableByCode(tx, dlv.code),
     );
     expect(hiddenAfterRevoke).toBeNull();
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        DeliverablesRepo.updateDeliverableStage(tx, {
+          id: dlv.id,
+          toStage: 'ASSEMBLED',
+          stageEnteredAtMs: 4_000,
+        }),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      withTenantContext(pool, { workspaceId: wsB }, (tx) =>
+        DeliverablesRepo.insertCustodyEvent(tx, {
+          deliverableId: dlv.id,
+          workspaceId: wsB,
+          occupantId: 'revoked-bot-b',
+          fromStage: 'IN_PRODUCTION',
+          toStage: 'ASSEMBLED',
+          activeCycleMs: 100,
+          queueWaitMs: 0,
+          utilityUnits: 1,
+          createdAtMs: 4_000,
+        }),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      withTenantContext(pool, { workspaceId: wsA }, (tx) =>
+        DeliverablesRepo.insertCustodyEvent(tx, {
+          deliverableId: dlv.id,
+          workspaceId: wsB,
+          occupantId: 'revoked-embassy-bot-b',
+          fromStage: 'IN_PRODUCTION',
+          toStage: 'ASSEMBLED',
+          activeCycleMs: 100,
+          queueWaitMs: 0,
+          utilityUnits: 1,
+          createdAtMs: 4_000,
+        }),
+      ),
+    ).rejects.toThrow();
 
     // Owner wsA retains full custody history (including partner custody recorded during active JV) after revocation
     const ownerFullHistory = await withTenantContext(pool, { workspaceId: wsA }, (tx) =>
       DeliverablesRepo.listCustodyEvents(tx, dlv.id),
     );
-    expect(ownerFullHistory).toHaveLength(2);
+    expect(ownerFullHistory).toHaveLength(3);
   });
 
   it('enforces_terminal_treaty_revocation_immutable_participants_and_partner_only_proposal_acceptance', async () => {
