@@ -6,7 +6,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { DncRegistryService } from '../src/outbound/dnc-normalizer.js';
 import { LeadDiscoveryService } from '../src/outbound/discovery-service.js';
 import { EmailVerificationService } from '../src/outbound/verification-service.js';
-import { OutboundGateValidator, countUniqueOutboundLinks } from '../src/outbound/outbound-gate.js';
+import {
+  OutboundGateValidator,
+  countUniqueOutboundLinks,
+  extractOutboundLinksFromHtml,
+} from '../src/outbound/outbound-gate.js';
 import {
   MailTransportRegistry,
   createDefaultMailRegistry,
@@ -534,5 +538,86 @@ describe('Deterministic Outbound Gate & Multi-Provider Mail Sync', () => {
     expect(htmlLinkBypassAttempt.json().reasons).toContain('TOO_MANY_LINKS');
 
     await app.close();
+  });
+
+  it('handles_tricky_html_attributes_image_only_unsub_whitespace_workspaceId_and_linear_O_N_benchmarks', async () => {
+    const dnc = new DncRegistryService();
+    const gate = new OutboundGateValidator({ dnc });
+
+    // Edge case 1: data-href ignored, title="->" does not close tag early, WHATWG &#10; stripped, and <a>U</a> deduped
+    expect(
+      extractOutboundLinksFromHtml(
+        '<a data-href="cta" title="Learn more ->" href="https://two.&#10;test">go</a>',
+      ),
+    ).toEqual(['https://two.test']);
+
+    expect(
+      extractOutboundLinksFromHtml(
+        '<a href="https://one.test">https://one.test</a>',
+      ),
+    ).toEqual(['https://one.test']);
+
+    // Edge case 2: empty body OR image-only htmlBody without unsubscribe fails MISSING_UNSUBSCRIBE
+    const emptyBodyWithHtmlUnsub = gate.validate({
+      workspaceId: 'ws-1',
+      recipientEmail: 'ada@acme-saas.io',
+      subject: 'Clean subject',
+      body: '',
+      htmlBody: '<p>Hi</p><p>Reply STOP to unsubscribe.</p>',
+      verificationStatus: 'VALID',
+    });
+    expect(emptyBodyWithHtmlUnsub.allowed).toBe(false);
+    expect(emptyBodyWithHtmlUnsub.reasons).toEqual(['MISSING_UNSUBSCRIBE']);
+
+    const imageOnlyHtml = gate.validate({
+      workspaceId: 'ws-1',
+      recipientEmail: 'ada@acme-saas.io',
+      subject: 'Clean subject',
+      body: 'Clean note.\nReply STOP to unsubscribe.',
+      htmlBody: '<img src="https://cdn.example/banner.png">',
+      verificationStatus: 'VALID',
+    });
+    expect(imageOnlyHtml.allowed).toBe(false);
+    expect(imageOnlyHtml.reasons).toEqual(['MISSING_UNSUBSCRIBE']);
+
+    // Edge case 3: Linear O(N) benchmarks (< 25ms) for adversarial HTML & merge-tag payloads
+    const startHtmlMs = performance.now();
+    const manyAnchors = `${'<a href="https://a.co">'.repeat(8000)}</a>`;
+    const anchorLinks = extractOutboundLinksFromHtml(manyAnchors);
+    const htmlElapsedMs = performance.now() - startHtmlMs;
+    expect(anchorLinks).toHaveLength(8000);
+    expect(htmlElapsedMs).toBeLessThan(25);
+
+    const startMergeMs = performance.now();
+    const adversarialBraces = `${'{'.repeat(50_000)}\n}}`;
+    const mergeRes = gate.validate({
+      workspaceId: 'ws-1',
+      recipientEmail: 'ada@acme-saas.io',
+      subject: 'Perf test',
+      body: `${adversarialBraces}\nReply STOP to unsubscribe.`,
+      verificationStatus: 'VALID',
+    });
+    const mergeElapsedMs = performance.now() - startMergeMs;
+    expect(mergeRes.allowed).toBe(true);
+    expect(mergeElapsedMs).toBeLessThan(25);
+
+    // Edge case 4: whitespace workspaceId falls back to 'default' cleanly without 500
+    const webhookSecret = 'whsec_ws_trim_123';
+    const mailRegistry = createDefaultMailRegistry({ dnc, webhookSecret });
+    const wsWhitespacePayload = JSON.stringify({
+      type: 'email.bounced',
+      workspaceId: '   ',
+      email: 'bounce@ｅｘａｍｐｌｅ.com',
+      bounceType: 'hard',
+    });
+    const hookRes = await mailRegistry.handleWebhook({
+      provider: 'resend',
+      rawBody: wsWhitespacePayload,
+      signatureHex: createHmac('sha256', webhookSecret)
+        .update(wsWhitespacePayload)
+        .digest('hex'),
+    });
+    expect(hookRes.suppressedEmail).toBe('bounce@example.com');
+    expect(dnc.isSuppressed('default', 'bounce@example.com').suppressed).toBe(true);
   });
 });

@@ -480,6 +480,11 @@ export async function registerOutboundRoutes(
               .code(err.statusCode)
               .send({ code: err.code, message: err.message });
           }
+          if (err instanceof InvalidEmailError) {
+            return reply
+              .code(400)
+              .send({ code: err.code, message: err.message });
+          }
           throw err;
         }
       },

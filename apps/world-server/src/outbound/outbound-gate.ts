@@ -265,62 +265,224 @@ export function countUniqueOutboundLinks(text: string): number {
   return extractOutboundLinks(text).length;
 }
 
+function isHtmlTagBoundary(code: number): boolean {
+  return isAsciiWhitespace(code) || code === 62 || code === 47; // whitespace, '>', '/'
+}
+
+function isAttrNameStopChar(code: number): boolean {
+  return (
+    isAsciiWhitespace(code) ||
+    code === 61 || // '='
+    code === 62 || // '>'
+    code === 47 || // '/'
+    code === 60 // '<'
+  );
+}
+
 /**
  * Extracts outbound HTTP(S) links from HTML `<a href="...">` / `<area href="...">`
- * attributes plus any raw HTTP(S) URLs in HTML text, deduplicating `<a href="U">U</a>`
- * only when the stripped inner anchor text equals `href`.
+ * attributes plus any raw HTTP(S) URLs in HTML text in strict linear O(N) time,
+ * respecting quoted `>` in attributes (`title="->"`), exact `href` matching
+ * (ignoring `data-href`), WHATWG `[\t\r\n]` stripping, and memoized `</a>` dedup.
  */
 export function extractOutboundLinksFromHtml(rawHtml: string): string[] {
   const cleaned = rawHtml.replace(ZERO_WIDTH_RE, '');
+  const lower = cleaned.toLowerCase();
   const urls: string[] = [];
   const coveredSpans: TextSpan[] = [];
 
-  const anchorTagRe = /<(?:a|area)\b[^>]*>/gi;
-  for (const tagMatch of cleaned.matchAll(anchorTagRe)) {
-    const tagStr = tagMatch[0];
-    const tagStart = tagMatch.index ?? 0;
-    const tagEnd = tagStart + tagStr.length;
+  let memoCloseA = -1;
+  let noMoreCloseA = false;
+  let memoNextOpenA = -1;
+  let noMoreNextOpenA = false;
 
-    const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/i.exec(
-      tagStr,
-    );
-    const rawHref = (
-      hrefMatch?.[1] ??
-      hrefMatch?.[2] ??
-      hrefMatch?.[3] ??
-      ''
-    ).trim();
-    const decodedHref = decodeHtmlEntities(rawHref).trim();
+  let i = 0;
+  while (i < cleaned.length) {
+    const lt = cleaned.indexOf('<', i);
+    if (lt === -1) {
+      break;
+    }
 
-    if (/^https?:\/\/\S+$/i.test(decodedHref)) {
-      urls.push(decodedHref);
-      if (hrefMatch && hrefMatch.index !== undefined) {
-        coveredSpans.push({
-          start: tagStart + hrefMatch.index,
-          end: tagStart + hrefMatch.index + hrefMatch[0].length,
-        });
+    if (cleaned.startsWith('<!--', lt)) {
+      const endComment = cleaned.indexOf('-->', lt + 4);
+      i = endComment === -1 ? cleaned.length : endComment + 3;
+      continue;
+    }
+
+    const afterLt = lt + 1;
+    if (afterLt >= cleaned.length) {
+      break;
+    }
+
+    // Only parse actual opening tags `<name...`
+    const firstChar = lower.charCodeAt(afterLt);
+    const isAsciiAlpha = firstChar >= 97 && firstChar <= 122;
+    if (!isAsciiAlpha) {
+      i = afterLt;
+      continue;
+    }
+
+    let tagKind: 'a' | 'area' | 'other' = 'other';
+    let attrStartCursor = afterLt;
+
+    if (
+      lower.startsWith('area', afterLt) &&
+      afterLt + 4 < cleaned.length &&
+      isHtmlTagBoundary(cleaned.charCodeAt(afterLt + 4))
+    ) {
+      tagKind = 'area';
+      attrStartCursor = afterLt + 4;
+    } else if (
+      lower.startsWith('a', afterLt) &&
+      afterLt + 1 < cleaned.length &&
+      isHtmlTagBoundary(cleaned.charCodeAt(afterLt + 1))
+    ) {
+      tagKind = 'a';
+      attrStartCursor = afterLt + 1;
+    } else {
+      // Advance past non-anchor tag name
+      while (
+        attrStartCursor < cleaned.length &&
+        !isHtmlTagBoundary(cleaned.charCodeAt(attrStartCursor))
+      ) {
+        attrStartCursor++;
+      }
+    }
+
+    // Linearly scan tag attributes up to `>` while respecting single/double quotes
+    let p = attrStartCursor;
+    let tagEnd = cleaned.length;
+    let foundHref: { rawValue: string; spanStart: number; spanEnd: number } | null =
+      null;
+
+    while (p < cleaned.length) {
+      while (
+        p < cleaned.length &&
+        (isAsciiWhitespace(cleaned.charCodeAt(p)) || cleaned.charCodeAt(p) === 47)
+      ) {
+        p++;
+      }
+      if (p >= cleaned.length) {
+        tagEnd = cleaned.length;
+        break;
+      }
+      if (cleaned.charCodeAt(p) === 62) {
+        tagEnd = p + 1;
+        break;
+      }
+      if (cleaned.charCodeAt(p) === 60) {
+        tagEnd = p;
+        break;
       }
 
-      if (tagStr.toLowerCase().startsWith('<a')) {
-        const lowerTail = cleaned.toLowerCase();
-        const closeTag = lowerTail.indexOf('</a>', tagEnd);
-        if (closeTag !== -1) {
-          const innerPlain = extractPlainTextFromHtml(
-            cleaned.slice(tagEnd, closeTag),
-          );
-          if (innerPlain.toLowerCase() === decodedHref.toLowerCase()) {
-            coveredSpans.push({ start: tagEnd, end: closeTag });
+      const nameStart = p;
+      while (
+        p < cleaned.length &&
+        !isAttrNameStopChar(cleaned.charCodeAt(p))
+      ) {
+        p++;
+      }
+      const attrName = lower.slice(nameStart, p);
+
+      while (p < cleaned.length && isAsciiWhitespace(cleaned.charCodeAt(p))) {
+        p++;
+      }
+
+      if (p < cleaned.length && cleaned.charCodeAt(p) === 61) {
+        // '='
+        p++;
+        while (p < cleaned.length && isAsciiWhitespace(cleaned.charCodeAt(p))) {
+          p++;
+        }
+
+        let rawValue = '';
+        if (p < cleaned.length && (cleaned.charCodeAt(p) === 34 || cleaned.charCodeAt(p) === 39)) {
+          const quoteChar = cleaned.charAt(p);
+          const valStart = p + 1;
+          const closeQ = cleaned.indexOf(quoteChar, valStart);
+          if (closeQ === -1) {
+            rawValue = cleaned.slice(valStart);
+            p = cleaned.length;
+          } else {
+            rawValue = cleaned.slice(valStart, closeQ);
+            p = closeQ + 1;
+          }
+        } else {
+          const valStart = p;
+          while (
+            p < cleaned.length &&
+            !isAsciiWhitespace(cleaned.charCodeAt(p)) &&
+            cleaned.charCodeAt(p) !== 62
+          ) {
+            p++;
+          }
+          rawValue = cleaned.slice(valStart, p);
+        }
+
+        if (attrName === 'href' && foundHref === null) {
+          foundHref = { rawValue, spanStart: nameStart, spanEnd: p };
+        }
+      } else if (p === nameStart) {
+        // Unexpected punctuation (e.g. `<` inside malformed attribute); advance 1 byte
+        p++;
+      }
+    }
+
+    if (tagKind !== 'other' && foundHref !== null) {
+      // Per WHATWG URL standard, strip ASCII tab/LF/CR before trimming & checking scheme
+      const decodedHref = decodeHtmlEntities(foundHref.rawValue)
+        .replace(/[\t\r\n]/g, '')
+        .trim();
+
+      if (/^https?:\/\/\S+$/i.test(decodedHref)) {
+        urls.push(decodedHref);
+        coveredSpans.push({
+          start: foundHref.spanStart,
+          end: foundHref.spanEnd,
+        });
+
+        if (tagKind === 'a') {
+          if (!noMoreCloseA && memoCloseA < tagEnd) {
+            const closeIdx = lower.indexOf('</a>', tagEnd);
+            if (closeIdx === -1) {
+              noMoreCloseA = true;
+              memoCloseA = -1;
+            } else {
+              memoCloseA = closeIdx;
+            }
+          }
+          if (!noMoreNextOpenA && memoNextOpenA < tagEnd) {
+            const openIdx = lower.indexOf('<a', tagEnd);
+            if (openIdx === -1) {
+              noMoreNextOpenA = true;
+              memoNextOpenA = -1;
+            } else {
+              memoNextOpenA = openIdx;
+            }
+          }
+
+          if (
+            memoCloseA !== -1 &&
+            (memoNextOpenA === -1 || memoCloseA < memoNextOpenA)
+          ) {
+            const innerPlain = extractPlainTextFromHtml(
+              cleaned.slice(tagEnd, memoCloseA),
+            );
+            if (innerPlain.toLowerCase() === decodedHref.toLowerCase()) {
+              coveredSpans.push({ start: tagEnd, end: memoCloseA });
+            }
           }
         }
       }
     }
+
+    i = tagEnd;
   }
 
   // Strip remaining HTML tags outside covered `href` spans and scan visible text for raw URLs
   let cursor = 0;
   const uncoveredPieces: string[] = [];
-  const sortedSpans = [...coveredSpans].sort((a, b) => a.start - b.start);
-  for (const span of sortedSpans) {
+  for (const span of coveredSpans) {
     if (span.start > cursor) {
       uncoveredPieces.push(cleaned.slice(cursor, span.start));
     }
@@ -340,6 +502,10 @@ function hasUnresolvedMergeTag(text: string): boolean {
   const cleaned = text.replace(ZERO_WIDTH_RE, '');
   let pos = 0;
   let lastScannedClose = -1;
+  let nextNewline = -1;
+  let nextOpenBrace = -1;
+  let noMoreNewline = false;
+  let noMoreOpenBrace = false;
 
   while (pos < cleaned.length) {
     const open = cleaned.indexOf('{{', pos);
@@ -353,8 +519,32 @@ function hasUnresolvedMergeTag(text: string): boolean {
     if (close === -1) return false;
     lastScannedClose = close;
 
-    const inner = cleaned.slice(searchFrom, close);
-    if (!inner.includes('\n') && !inner.includes('{')) {
+    if (!noMoreNewline && nextNewline < searchFrom) {
+      const nl = cleaned.indexOf('\n', searchFrom);
+      if (nl === -1) {
+        noMoreNewline = true;
+        nextNewline = -1;
+      } else {
+        nextNewline = nl;
+      }
+    }
+
+    if (!noMoreOpenBrace && nextOpenBrace < searchFrom) {
+      const ob = cleaned.indexOf('{', searchFrom);
+      if (ob === -1) {
+        noMoreOpenBrace = true;
+        nextOpenBrace = -1;
+      } else {
+        nextOpenBrace = ob;
+      }
+    }
+
+    const hasNewlineInside =
+      !noMoreNewline && nextNewline >= searchFrom && nextNewline < close;
+    const hasOpenBraceInside =
+      !noMoreOpenBrace && nextOpenBrace >= searchFrom && nextOpenBrace < close;
+
+    if (!hasNewlineInside && !hasOpenBraceInside) {
       return true;
     }
     pos = open + 1;
@@ -492,16 +682,12 @@ export class OutboundGateValidator {
     if (input.hasUnsubscribeFooter === false) {
       reasons.push('MISSING_UNSUBSCRIBE');
     } else if (input.hasUnsubscribeFooter === undefined) {
-      const hasBodyText = normalizedBody.length > 0;
       const bodyHasUnsub = UNSUBSCRIBE_TEXT_RE.test(normalizedBody);
-      const hasHtml = normalizedHtmlText.length > 0;
+      const hasNonEmptyHtmlBody =
+        typeof input.htmlBody === 'string' && input.htmlBody.trim().length > 0;
       const htmlHasUnsub = UNSUBSCRIBE_TEXT_RE.test(normalizedHtmlText);
 
-      if (
-        (hasBodyText && !bodyHasUnsub) ||
-        (hasHtml && !htmlHasUnsub) ||
-        (!hasBodyText && !hasHtml)
-      ) {
+      if (!bodyHasUnsub || (hasNonEmptyHtmlBody && !htmlHasUnsub)) {
         reasons.push('MISSING_UNSUBSCRIBE');
       }
     }

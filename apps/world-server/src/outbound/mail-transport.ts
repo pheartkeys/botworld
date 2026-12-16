@@ -767,12 +767,16 @@ export class MailTransportRegistry {
         ? (payload.Metadata as Record<string, unknown>)
         : undefined;
 
-    const workspaceId = String(
+    const rawWorkspaceId =
       payload.workspaceId ??
-        dataObj?.workspaceId ??
-        metadataObj?.workspaceId ??
-        'default',
-    ).trim();
+      dataObj?.workspaceId ??
+      metadataObj?.workspaceId;
+    const workspaceId =
+      typeof rawWorkspaceId === 'string' && rawWorkspaceId.trim().length > 0
+        ? rawWorkspaceId.trim()
+        : typeof rawWorkspaceId === 'number'
+          ? String(rawWorkspaceId)
+          : 'default';
 
     const eventType = String(
       payload.type ?? payload.RecordType ?? 'unknown',
