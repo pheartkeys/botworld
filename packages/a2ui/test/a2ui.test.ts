@@ -332,4 +332,90 @@ describe('A2UI v1.0 Wire Envelope & Zero-Wall-of-Text Compiler', () => {
     });
     expect(JSON.stringify(jvEnvelopes)).toContain('JointVentureVisaCard');
   });
+
+  it('prevents markdown-stripping XSS re-assembly and strips edge-case HTML/event/URI payloads without crashing', () => {
+    const trickyShort =
+      "Test `<b`> and on**click**=1 and **java**script:alert(1) and < b>spaced< /b> and <img/src=x> and <p title='a<b'>kept</p> onclick=";
+    const shortStream = compileAgentOutputToA2ui({
+      surfaceId: 'surf-reassembly-short',
+      rawText: trickyShort,
+    });
+    const shortSerialized = JSON.stringify(shortStream);
+    expect(shortSerialized).not.toContain('<b>');
+    expect(shortSerialized).not.toContain('< b>');
+    expect(shortSerialized).not.toContain('<img');
+    expect(shortSerialized).not.toContain('<p ');
+    expect(shortSerialized).not.toContain('onclick=');
+    expect(shortSerialized).not.toContain('javascript:');
+    expect(shortSerialized).toContain('kept');
+
+    const trickyLong = `${trickyShort} ${'Operational metric CPA < $61 remained stable across 4 grids. '.repeat(6)} data:image/svg+xml,<svg/onload=1>`;
+    const longStream = compileAgentOutputToA2ui({
+      surfaceId: 'surf-reassembly-long',
+      rawText: trickyLong,
+    });
+    const longSerialized = JSON.stringify(longStream);
+    expect(longSerialized).not.toContain('data:image/svg+xml');
+    expect(longSerialized).not.toContain('onclick=');
+    expect(longSerialized).not.toContain('<b>');
+    expect(longSerialized).toContain('CPA < $61');
+  });
+
+  it('blocks slash-delimited tags, unlisted on* handlers, svg/xhtml data URIs, and unknown props like dangerouslySetInnerHTML', () => {
+    const blockedPayloads = [
+      '<details/open/onbeforetoggle=alert(1)>',
+      '<dialog/open/oncancel=alert(1)>',
+      '< b>spaced tag</b>',
+      "<p title='a<b'>x</p>",
+      'data:image/svg+xml;base64,PHN2Zy8+',
+      'data:application/xhtml+xml,<html/>',
+      'foo onbeforetoggle= bar',
+    ];
+
+    for (const badText of blockedPayloads) {
+      expect(() =>
+        validateA2uiEnvelope({
+          type: 'surfaceUpdate',
+          surfaceId: 'surf-blocked',
+          components: [{ id: 'root', component: 'Text', props: { text: badText } }],
+        }),
+      ).toThrow();
+    }
+
+    // Unknown props like dangerouslySetInnerHTML must be rejected by .strict()
+    expect(() =>
+      validateA2uiEnvelope({
+        type: 'surfaceUpdate',
+        surfaceId: 'surf-unknown-prop',
+        components: [
+          {
+            id: 'root',
+            component: 'Text',
+            props: {
+              text: 'ok',
+              dangerouslySetInnerHTML: { __html: 'x' },
+            },
+          },
+        ],
+      }),
+    ).toThrow();
+
+    expect(() =>
+      validateA2uiEnvelope({
+        type: 'surfaceUpdate',
+        surfaceId: 'surf-unknown-card-prop',
+        components: [
+          {
+            id: 'root',
+            component: 'BriefingCard',
+            props: {
+              headline: 'Status',
+              bullets: ['All nominal'],
+              unexpectedArbitraryProp: true,
+            },
+          },
+        ],
+      }),
+    ).toThrow();
+  });
 });

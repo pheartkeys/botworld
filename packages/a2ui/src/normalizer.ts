@@ -10,7 +10,13 @@ import {
   A2UI_PROTOCOL_VERSION,
   BOTWORLD_OPS_CATALOG_ID,
   BotWorldCardPayloadSchema,
+  HTML_CLOSING_TAG_PATTERN,
+  HTML_COMMENT_PATTERN,
+  HTML_OPEN_OR_VOID_TAG_PATTERN,
+  HTML_SPACED_OPEN_TAG_PATTERN,
   MAX_INLINE_PROSE_CHARS,
+  UNCLOSED_DANGEROUS_TAG_PATTERN,
+  containsUnsafeMarkup,
   type A2uiCardAction,
   type BotWorldCardPayload,
   type BriefingCardProps,
@@ -22,29 +28,67 @@ import { validateA2uiEnvelope, type A2uiEnvelope } from './v1-envelope.js';
 
 export const DEFAULT_BOTTLENECK_WAIT_THRESHOLD_MS = 10 * 60_000;
 
-/**
- * Strips executable blocks (`<script>`, `<style>`, `<iframe>`, `<object>`, `<svg>`),
- * HTML comments, HTML tags, inline DOM event attributes, and dangerous URI schemes
- * while preserving plain inequalities such as `"CPA < $61"`.
- */
-export function sanitizeUntrustedText(raw: string): string {
-  return raw
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(
-      /<\s*(script|style|iframe|object|embed|svg|math)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi,
-      ' ',
-    )
-    .replace(/<\s*\/?\s*(?:script|style|iframe|object|embed|svg|math)\b[^>]*>?/gi, ' ')
-    .replace(/<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^<>]*)?\/?>/g, ' ')
-    .replace(
-      /\bon(?:click|dblclick|error|load|unload|mouseover|mouseenter|mouseleave|mousedown|mouseup|mousemove|focus|blur|submit|reset|change|input|keydown|keyup|keypress|pointerdown|pointerup|animationstart|animationend|transitionend|toggle|wheel|drag|drop|paste|copy|cut)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,
-      ' ',
-    )
-    .replace(/\b(?:javascript|vbscript)\s*:/gi, '')
-    .replace(/\bdata\s*:\s*text\/html/gi, '')
+const MAX_SANITIZER_PASSES = 32;
+
+const GLOBAL_COMMENT_REGEX = new RegExp(HTML_COMMENT_PATTERN.source, 'g');
+const GLOBAL_PAIRED_DANGEROUS_BLOCK_REGEX =
+  /<\s*(script|style|iframe|object|embed|svg|math|applet|template|noscript)\b(?:"[^"]*"|'[^']*'|[^>])*?>[\s\S]*?<\s*\/\s*\1\s*>/gi;
+const GLOBAL_OPEN_OR_VOID_TAG_REGEX = new RegExp(
+  HTML_OPEN_OR_VOID_TAG_PATTERN.source,
+  'g',
+);
+const GLOBAL_SPACED_OPEN_TAG_REGEX = new RegExp(
+  HTML_SPACED_OPEN_TAG_PATTERN.source,
+  'g',
+);
+const GLOBAL_CLOSING_TAG_REGEX = new RegExp(HTML_CLOSING_TAG_PATTERN.source, 'g');
+const GLOBAL_UNCLOSED_DANGEROUS_TAG_REGEX = new RegExp(
+  UNCLOSED_DANGEROUS_TAG_PATTERN.source,
+  'gi',
+);
+const GLOBAL_INLINE_HANDLER_REGEX =
+  /\bon[a-z]{2,}\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)/gi;
+const GLOBAL_JS_VBS_URI_REGEX = /\b(?:javascript|vbscript)\s*:/gi;
+const GLOBAL_DANGEROUS_DATA_URI_REGEX =
+  /\bdata\s*:\s*(?:text\/html|image\/svg\+xml|application\/xhtml\+xml|text\/xml|application\/xml|text\/javascript|application\/javascript)[^\s"'>)]*/gi;
+
+function sanitizeHtmlAndXssOnce(input: string): string {
+  return input
+    .replace(GLOBAL_COMMENT_REGEX, ' ')
+    .replace(GLOBAL_PAIRED_DANGEROUS_BLOCK_REGEX, ' ')
+    .replace(GLOBAL_UNCLOSED_DANGEROUS_TAG_REGEX, ' ')
+    .replace(GLOBAL_OPEN_OR_VOID_TAG_REGEX, ' ')
+    .replace(GLOBAL_SPACED_OPEN_TAG_REGEX, ' ')
+    .replace(GLOBAL_CLOSING_TAG_REGEX, ' ')
+    .replace(GLOBAL_INLINE_HANDLER_REGEX, ' ')
+    .replace(GLOBAL_JS_VBS_URI_REGEX, '')
+    .replace(GLOBAL_DANGEROUS_DATA_URI_REGEX, '')
     .replace(/[ \t\f\v]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+/**
+ * Strips executable blocks (`<script>`, `<style>`, `<iframe>`, `<object>`, `<svg>`),
+ * HTML comments, HTML tags (including slash-delimited attributes, spaced `< b>`, and
+ * `<` inside quoted attributes), inline DOM `on*=` attributes (including valueless/trailing),
+ * and dangerous URI schemes (`javascript:`, `vbscript:`, `data:text/html`, `data:image/svg+xml`,
+ * `data:application/xhtml+xml`) in a fixed-point loop until stable.
+ * Preserves plain inequalities such as `"CPA < $61"`.
+ */
+export function sanitizeUntrustedText(raw: string): string {
+  let current = raw;
+  for (let i = 0; i < MAX_SANITIZER_PASSES; i++) {
+    const next = sanitizeHtmlAndXssOnce(current);
+    if (next === current) {
+      break;
+    }
+    current = next;
+  }
+  if (containsUnsafeMarkup(current)) {
+    current = current.replace(/[<>=:]/g, ' ').replace(/[ \t\f\v]+/g, ' ').trim();
+  }
+  return current;
 }
 
 /**
@@ -54,13 +98,33 @@ export function sanitizeUntrustedText(raw: string): string {
 export function stripMarkdownFormatting(text: string): string {
   return text
     .replace(/```[a-zA-Z0-9_-]*\n?([\s\S]*?)```/g, '$1')
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/!\[([^\]]*)\]\((?:[^()]+|\([^()]*\))*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\((?:[^()]+|\([^()]*\))*\)/g, '$1')
     .replace(/^\s*#{1,6}\s+/gm, '')
     .replace(/(\*\*|__)(.*?)\1/g, '$2')
-    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*(\S(?:[^*\n]*\S)?)\*/g, '$1')
+    .replace(/`+([^`]*)`+/g, '$1')
     .replace(/[ \t]+/g, ' ')
     .trim();
+}
+
+/**
+ * Runs Markdown formatting removal followed by HTML/XSS sanitization inside a
+ * fixed-point loop so split payloads like ``"`<b`>"``, `"on**click**=1"`, or
+ * `"**java**script:alert(1)"` cannot re-assemble into unsafe markup after
+ * Markdown delimiters are stripped.
+ */
+export function sanitizeMarkdownProse(raw: string): string {
+  let current = raw;
+  for (let i = 0; i < MAX_SANITIZER_PASSES; i++) {
+    const strippedMd = stripMarkdownFormatting(current);
+    const sanitized = sanitizeUntrustedText(strippedMd);
+    if (sanitized === current) {
+      return sanitized;
+    }
+    current = sanitized;
+  }
+  return sanitizeUntrustedText(current);
 }
 
 /**
@@ -128,8 +192,8 @@ interface NormalizedBriefingResult {
 }
 
 function normalizeProseToBriefing(rawInput: string): NormalizedBriefingResult {
-  const sanitizedTranscript = sanitizeUntrustedText(rawInput);
-  const plainText = stripMarkdownFormatting(sanitizedTranscript) || 'Operational Briefing';
+  const sanitizedTranscript = sanitizeMarkdownProse(rawInput);
+  const plainText = sanitizedTranscript || 'Operational Briefing';
   const wasOverThreshold =
     rawInput.trim().length > MAX_INLINE_PROSE_CHARS ||
     sanitizedTranscript.length > MAX_INLINE_PROSE_CHARS;
@@ -264,6 +328,19 @@ export function compileAgentOutputToA2ui(
     let autoOverflowTranscript: string | undefined;
 
     if (sanitizedCard.component === 'BriefingCard') {
+      const sanitizedHeadline = sanitizeMarkdownProse(sanitizedCard.props.headline);
+      const sanitizedBullets = sanitizedCard.props.bullets.map((b) =>
+        sanitizeMarkdownProse(b),
+      );
+      sanitizedCard.props = {
+        ...sanitizedCard.props,
+        headline: sanitizedHeadline || 'Operational Briefing',
+        bullets: sanitizedBullets.filter((b) => b.length > 0),
+      };
+      if (sanitizedCard.props.bullets.length === 0) {
+        sanitizedCard.props.bullets = [sanitizedCard.props.headline];
+      }
+
       const combinedLen =
         sanitizedCard.props.headline.length +
         sanitizedCard.props.bullets.join(' ').length;
@@ -284,7 +361,7 @@ export function compileAgentOutputToA2ui(
     const parsedCard = BotWorldCardPayloadSchema.parse(sanitizedCard);
     const sanitizedRawText =
       typeof input.rawText === 'string'
-        ? sanitizeUntrustedText(input.rawText)
+        ? sanitizeMarkdownProse(input.rawText)
         : autoOverflowTranscript;
 
     const dataModel: Record<string, unknown> = {
