@@ -1,3 +1,4 @@
+import type { JointVentureEmbassy } from '@botworld/shared';
 import type { DbClient } from '../client.js';
 
 export type CollaborationTreatyStatus = 'PROPOSED' | 'ACTIVE' | 'REVOKED';
@@ -30,6 +31,47 @@ export interface ShareDeliverableWithTreatyInput {
   treatyId: string;
   deliverableId: string;
   sharedAtMs?: number;
+}
+
+export interface AllocateEmbassyPlotInput {
+  treatyId: string;
+  chunkX: number;
+  chunkZ: number;
+  parcelCode: string;
+  nowMs?: number;
+}
+
+interface EmbassyRow {
+  id: string;
+  treaty_id: string;
+  host_workspace_id: string;
+  partner_workspace_id: string;
+  embassy_name: string;
+  zone: 'JOINT_VENTURE_DISTRICT';
+  chunk_x: number | string;
+  chunk_z: number | string;
+  parcel_code: string;
+  treaty_status?: CollaborationTreatyStatus;
+  created_at_ms: number | string;
+}
+
+function mapEmbassyRow(row: EmbassyRow): JointVentureEmbassy {
+  const embassy: JointVentureEmbassy = {
+    id: row.id,
+    treatyId: row.treaty_id,
+    hostWorkspaceId: row.host_workspace_id,
+    partnerWorkspaceId: row.partner_workspace_id,
+    embassyName: row.embassy_name,
+    zone: row.zone,
+    chunkX: Number(row.chunk_x),
+    chunkZ: Number(row.chunk_z),
+    parcelCode: row.parcel_code,
+    createdAtMs: Number(row.created_at_ms),
+  };
+  if (row.treaty_status !== undefined) {
+    embassy.status = row.treaty_status;
+  }
+  return embassy;
 }
 
 interface TreatyRow {
@@ -214,5 +256,119 @@ export const TreatiesRepo = {
       `,
     );
     return res.rows.map(mapTreatyRow);
+  },
+
+  async allocateEmbassyPlot(
+    tx: DbClient,
+    input: AllocateEmbassyPlotInput,
+  ): Promise<JointVentureEmbassy> {
+    const createdAtMs = input.nowMs ?? Date.now();
+    const res = await tx.query<EmbassyRow>(
+      `
+        INSERT INTO joint_venture_embassies (
+          treaty_id,
+          host_workspace_id,
+          partner_workspace_id,
+          embassy_name,
+          zone,
+          chunk_x,
+          chunk_z,
+          parcel_code,
+          created_at_ms
+        )
+        SELECT
+          ct.id,
+          ct.host_workspace_id,
+          ct.partner_workspace_id,
+          ct.embassy_name,
+          'JOINT_VENTURE_DISTRICT',
+          $2,
+          $3,
+          $4,
+          $5
+        FROM collaboration_treaties ct
+        WHERE ct.id = $1::uuid
+          AND ct.host_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+          AND ct.status = 'ACTIVE'
+        ON CONFLICT (treaty_id)
+        DO UPDATE SET
+          chunk_x = EXCLUDED.chunk_x,
+          chunk_z = EXCLUDED.chunk_z,
+          parcel_code = EXCLUDED.parcel_code
+        RETURNING
+          id,
+          treaty_id,
+          host_workspace_id,
+          partner_workspace_id,
+          embassy_name,
+          zone,
+          chunk_x,
+          chunk_z,
+          parcel_code,
+          (SELECT status FROM collaboration_treaties WHERE id = $1::uuid) AS treaty_status,
+          created_at_ms
+      `,
+      [input.treatyId, input.chunkX, input.chunkZ, input.parcelCode, createdAtMs],
+    );
+
+    const row = res.rows[0];
+    if (!row) {
+      throw new Error(
+        `Treaty ${input.treatyId} not found or current workspace cannot allocate JV embassy plot`,
+      );
+    }
+    return mapEmbassyRow(row);
+  },
+
+  async getEmbassyByTreatyId(
+    tx: DbClient,
+    treatyId: string,
+  ): Promise<JointVentureEmbassy | null> {
+    const res = await tx.query<EmbassyRow>(
+      `
+        SELECT
+          e.id,
+          e.treaty_id,
+          e.host_workspace_id,
+          e.partner_workspace_id,
+          e.embassy_name,
+          e.zone,
+          e.chunk_x,
+          e.chunk_z,
+          e.parcel_code,
+          ct.status AS treaty_status,
+          e.created_at_ms
+        FROM joint_venture_embassies e
+        JOIN collaboration_treaties ct ON ct.id = e.treaty_id
+        WHERE e.treaty_id = $1::uuid
+        LIMIT 1
+      `,
+      [treatyId],
+    );
+    const row = res.rows[0];
+    return row ? mapEmbassyRow(row) : null;
+  },
+
+  async listEmbassies(tx: DbClient): Promise<JointVentureEmbassy[]> {
+    const res = await tx.query<EmbassyRow>(
+      `
+        SELECT
+          e.id,
+          e.treaty_id,
+          e.host_workspace_id,
+          e.partner_workspace_id,
+          e.embassy_name,
+          e.zone,
+          e.chunk_x,
+          e.chunk_z,
+          e.parcel_code,
+          ct.status AS treaty_status,
+          e.created_at_ms
+        FROM joint_venture_embassies e
+        JOIN collaboration_treaties ct ON ct.id = e.treaty_id
+        ORDER BY e.created_at_ms DESC, e.id ASC
+      `,
+    );
+    return res.rows.map(mapEmbassyRow);
   },
 };
