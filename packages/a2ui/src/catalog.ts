@@ -131,7 +131,10 @@ interface LinearHtmlScanState {
   noDoubleQuoteFrom: number;
   noSingleQuoteFrom: number;
   failedUnquotedFrom: Uint8Array | null;
+  failedSpacedFrom: Uint8Array | null;
   missingClosingBlockTag: Set<string>;
+  scratchPos: number[];
+  scratchBits: number[];
 }
 
 function createLinearHtmlScanState(text: string): LinearHtmlScanState {
@@ -140,7 +143,10 @@ function createLinearHtmlScanState(text: string): LinearHtmlScanState {
     noDoubleQuoteFrom: text.length,
     noSingleQuoteFrom: text.length,
     failedUnquotedFrom: null,
+    failedSpacedFrom: null,
     missingClosingBlockTag: new Set<string>(),
+    scratchPos: [],
+    scratchBits: [],
   };
 }
 
@@ -161,7 +167,9 @@ function findTagCloseGtLinear(
     return -1;
   }
 
-  const visitedUnquoted: number[] = [];
+  const visitedUnquoted = state.scratchPos;
+  visitedUnquoted.length = 0;
+
   for (let j = fromIdx; j <= state.lastGtIdx; j++) {
     if (state.failedUnquotedFrom !== null && state.failedUnquotedFrom[j] === 1) {
       break;
@@ -194,8 +202,8 @@ function findTagCloseGtLinear(
   if (state.failedUnquotedFrom === null) {
     state.failedUnquotedFrom = new Uint8Array(text.length);
   }
-  for (const pos of visitedUnquoted) {
-    state.failedUnquotedFrom[pos] = 1;
+  for (let m = 0; m < visitedUnquoted.length; m++) {
+    state.failedUnquotedFrom[visitedUnquoted[m]] = 1;
   }
   return -1;
 }
@@ -249,9 +257,36 @@ function matchSpacedOpenTagEndLinear(
   if (afterNameIdx > state.lastGtIdx) {
     return -1;
   }
+  if (
+    state.failedSpacedFrom !== null &&
+    (state.failedSpacedFrom[afterNameIdx] & 1) !== 0
+  ) {
+    return -1;
+  }
+
+  const visitedPos = state.scratchPos;
+  const visitedBits = state.scratchBits;
+  visitedPos.length = 0;
+  visitedBits.length = 0;
+
+  const failAndMemoize = (): number => {
+    if (visitedPos.length > 0) {
+      if (state.failedSpacedFrom === null) {
+        state.failedSpacedFrom = new Uint8Array(text.length);
+      }
+      for (let m = 0; m < visitedPos.length; m++) {
+        state.failedSpacedFrom[visitedPos[m]] |= visitedBits[m];
+      }
+    }
+    return -1;
+  };
+
+  visitedPos.push(afterNameIdx);
+  visitedBits.push(1);
+
   let k = skipWhitespace(text, afterNameIdx);
   if (k >= text.length) {
-    return -1;
+    return failAndMemoize();
   }
 
   // `< b>` or `< br/>`
@@ -266,6 +301,16 @@ function matchSpacedOpenTagEndLinear(
   let kPos = afterNameIdx;
 
   while (kPos <= state.lastGtIdx) {
+    const preBit = sawAssignment ? 2 : 1;
+    if (
+      state.failedSpacedFrom !== null &&
+      (state.failedSpacedFrom[kPos] & preBit) !== 0
+    ) {
+      return failAndMemoize();
+    }
+    visitedPos.push(kPos);
+    visitedBits.push(preBit);
+
     while (
       kPos < text.length &&
       (isAsciiWhitespace(text.charCodeAt(kPos)) || text.charCodeAt(kPos) === 47)
@@ -275,17 +320,27 @@ function matchSpacedOpenTagEndLinear(
         kPos + 1 < text.length &&
         text.charCodeAt(kPos + 1) === 62
       ) {
-        return sawAssignment ? kPos + 2 : -1;
+        return sawAssignment ? kPos + 2 : failAndMemoize();
       }
       kPos++;
     }
     if (kPos >= text.length) {
-      return -1;
+      return failAndMemoize();
     }
+
+    const postBit = sawAssignment ? 2 : 1;
+    if (
+      state.failedSpacedFrom !== null &&
+      (state.failedSpacedFrom[kPos] & postBit) !== 0
+    ) {
+      return failAndMemoize();
+    }
+    visitedPos.push(kPos);
+    visitedBits.push(postBit);
 
     const code = text.charCodeAt(kPos);
     if (code === 62) {
-      return sawAssignment ? kPos + 1 : -1;
+      return sawAssignment ? kPos + 1 : failAndMemoize();
     }
 
     if (code === 61) {
@@ -310,13 +365,13 @@ function matchSpacedOpenTagEndLinear(
         continue;
       }
       // Bare word followed by space/other token (e.g. `maxVal and` in `a < maxVal and b > c`)
-      return -1;
+      return failAndMemoize();
     }
 
-    return -1;
+    return failAndMemoize();
   }
 
-  return -1;
+  return failAndMemoize();
 }
 
 function consumeAttrValueLinear(
@@ -345,7 +400,8 @@ function consumeAttrValueLinear(
   while (
     k < text.length &&
     !isAsciiWhitespace(text.charCodeAt(k)) &&
-    text.charCodeAt(k) !== 62
+    text.charCodeAt(k) !== 62 &&
+    text.charCodeAt(k) !== 60
   ) {
     k++;
   }

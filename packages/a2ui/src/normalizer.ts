@@ -52,14 +52,16 @@ function sanitizeHtmlAndXssOnce(input: string): string {
  */
 export function sanitizeUntrustedText(raw: string): string {
   let current = raw;
+  let converged = false;
   for (let i = 0; i < MAX_SANITIZER_PASSES; i++) {
     const next = sanitizeHtmlAndXssOnce(current);
     if (next === current) {
+      converged = true;
       break;
     }
     current = next;
   }
-  if (containsUnsafeMarkup(current)) {
+  if (!converged && containsUnsafeMarkup(current)) {
     current = current.replace(/[<>=:]/g, ' ').replace(/[ \t\f\v]+/g, ' ').trim();
   }
   return current;
@@ -311,6 +313,9 @@ export function sanitizeMarkdownProse(raw: string): string {
   let current = raw;
   for (let i = 0; i < MAX_SANITIZER_PASSES; i++) {
     const strippedMd = stripMarkdownFormatting(current);
+    if (i > 0 && strippedMd === current) {
+      return current;
+    }
     const sanitized = sanitizeUntrustedText(strippedMd);
     if (sanitized === current) {
       return sanitized;
@@ -475,10 +480,11 @@ function normalizeProseToBriefing(rawInput: string): NormalizedBriefingResult {
       .filter((s) => s.length > 0);
     if (segments.length > 1 || wasOverThreshold) {
       headline =
-        truncatePlain(sanitizeMarkdownProse(segments[0] ?? headline), 64) || headline;
+        sanitizeMarkdownProse(truncatePlain(segments[0] ?? headline, 64)) || headline;
       const joinedRest =
         segments.length > 1 ? segments.slice(1).join(' ') : (segments[0] ?? plainText);
-      bodyText = sanitizeMarkdownProse(joinedRest);
+      bodyText =
+        segments.length > 1 ? sanitizeMarkdownProse(joinedRest) : joinedRest;
     }
   }
 
@@ -499,7 +505,7 @@ function normalizeProseToBriefing(rawInput: string): NormalizedBriefingResult {
 
   const rawSentences = bodyText
     .split(/(?:\r?\n)+|(?<=[.!?])\s+/)
-    .map((s) => sanitizeMarkdownProse(s.replace(/^[-*•\d.)]+\s+/, '')))
+    .map((s) => s.replace(/^[-*•\d.)]+\s+/, '').trim())
     .filter((s) => s.length > 0);
 
   const uniqueCandidates: string[] = [];
@@ -509,6 +515,7 @@ function normalizeProseToBriefing(rawInput: string): NormalizedBriefingResult {
     if (!seenLower.has(norm)) {
       seenLower.add(norm);
       uniqueCandidates.push(sentence);
+      if (uniqueCandidates.length >= 6) break;
     }
   }
 
@@ -520,7 +527,7 @@ function normalizeProseToBriefing(rawInput: string): NormalizedBriefingResult {
     const joinSpaceCost = bullets.length > 0 ? 1 : 0;
     const perBulletCap = Math.min(110, remainingBudget - joinSpaceCost);
     if (perBulletCap < 20) break;
-    const bullet = sanitizeUntrustedText(truncatePlain(candidate, perBulletCap));
+    const bullet = sanitizeMarkdownProse(truncatePlain(candidate, perBulletCap));
     if (!bullet) continue;
     bullets.push(bullet);
     remainingBudget -= bullet.length + joinSpaceCost;
@@ -665,8 +672,6 @@ export function compileAgentOutputToA2ui(
 
   if (typeof input.rawText === 'string') {
     const { props, dataModel } = normalizeProseToBriefing(input.rawText);
-    const finalProps = sanitizeJsonValue(props as unknown as Record<string, unknown>);
-    const finalDataModel = sanitizeJsonValue(dataModel);
 
     const stream: A2uiEnvelope[] = [
       {
@@ -678,7 +683,7 @@ export function compileAgentOutputToA2ui(
           {
             id: 'root',
             component: 'BriefingCard',
-            props: finalProps,
+            props: props as unknown as Record<string, unknown>,
           },
         ],
       },
@@ -687,7 +692,7 @@ export function compileAgentOutputToA2ui(
         version: A2UI_PROTOCOL_VERSION,
         surfaceId,
         path: '/',
-        dataModel: finalDataModel,
+        dataModel,
       },
       {
         type: 'beginRendering',

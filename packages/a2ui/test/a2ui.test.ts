@@ -456,13 +456,15 @@ describe('A2UI v1.0 Wire Envelope & Zero-Wall-of-Text Compiler', () => {
     expect(JSON.stringify(overflowCardStream)).not.toContain('javascript:');
   });
 
-  it('evaluates unclosed tag and markdown link inputs (200 repeats) in linear O(N) time (< 25ms)', () => {
+  it('evaluates unclosed tag and markdown link inputs (up to 4000 repeats) in linear O(N) time (< 25ms)', () => {
     const adversarialInputs = [
       '<a ' + '"x"'.repeat(200),
       '</a ' + '"x"'.repeat(200),
       '< a' + '=1'.repeat(200),
       '[a](' + 'a'.repeat(200),
       '<a '.repeat(200) + '">',
+      '< a=1'.repeat(4000) + ' !>',
+      '< a="<b=" '.repeat(2000) + '!>',
     ];
 
     const start = performance.now();
