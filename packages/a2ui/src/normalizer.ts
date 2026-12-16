@@ -1,24 +1,36 @@
 import {
+  ApprovalRequestRecordSchema,
+  BotWorkVisaSchema,
   DELIVERABLE_STAGES,
   DeliverableCustodyEventSchema,
   DeliverableRecordSchema,
+  type ApprovalRequestRecord,
+  type BotWorkVisa,
   type DeliverableCustodyEvent,
   type DeliverableRecord,
+  type FlowDomain,
 } from '@botworld/shared';
 import { z } from 'zod';
 import {
   A2UI_PROTOCOL_VERSION,
   BOTWORLD_OPS_CATALOG_ID,
   BotWorldCardPayloadSchema,
+  ExperimentEvaluationReportSchema,
   MAX_INLINE_PROSE_CHARS,
   containsUnsafeMarkup,
   stripHtmlMarkupLinearOnce,
   type A2uiCardAction,
+  type ApprovalGateCardProps,
   type BotWorldCardPayload,
   type BriefingCardProps,
   type BriefingMetricItem,
   type DeliverablePassportCardProps,
   type DeliverableStageStep,
+  type ExperimentEvaluationReport,
+  type ExperimentVariantEvaluation,
+  type FlowBlueprintExperimentCardProps,
+  type FlowBlueprintExperimentVariantCardItem,
+  type JointVentureVisaCardProps,
 } from './catalog.js';
 import { validateA2uiEnvelope, type A2uiEnvelope } from './v1-envelope.js';
 
@@ -880,4 +892,533 @@ export function buildDeliverablePassportSurface(
   ];
 
   return stream.map((env) => validateA2uiEnvelope(env));
+}
+
+function sanitizeInlineText(
+  raw: string,
+  maxChars: number,
+  fallback: string,
+  stripMarkdown = true,
+): string {
+  const cleaned = stripMarkdown
+    ? sanitizeMarkdownProse(raw)
+    : sanitizeUntrustedText(raw);
+  if (!cleaned) {
+    return fallback;
+  }
+  const truncated = truncatePlain(cleaned, maxChars);
+  const resanitized = stripMarkdown
+    ? sanitizeMarkdownProse(truncated)
+    : sanitizeUntrustedText(truncated);
+  return resanitized || fallback;
+}
+
+function buildCardSurfaceStream(
+  surfaceId: string,
+  builderName: string,
+  component: BotWorldCardPayload['component'],
+  props: Record<string, unknown>,
+  dataModel: Record<string, unknown>,
+): A2uiEnvelope[] {
+  const cleanSurfaceId = sanitizeUntrustedText(surfaceId?.trim() ?? '');
+  if (!cleanSurfaceId) {
+    throw new Error(`${builderName} requires a non-empty surfaceId`);
+  }
+  const safeProps = sanitizeJsonValue(props);
+  const safeDataModel = sanitizeJsonValue(dataModel);
+
+  const stream: A2uiEnvelope[] = [
+    {
+      type: 'surfaceUpdate',
+      version: A2UI_PROTOCOL_VERSION,
+      surfaceId: cleanSurfaceId,
+      catalogId: BOTWORLD_OPS_CATALOG_ID,
+      components: [
+        {
+          id: 'root',
+          component,
+          props: safeProps,
+        },
+      ],
+    },
+    {
+      type: 'dataModelUpdate',
+      version: A2UI_PROTOCOL_VERSION,
+      surfaceId: cleanSurfaceId,
+      path: '/',
+      dataModel: safeDataModel,
+    },
+    {
+      type: 'beginRendering',
+      version: A2UI_PROTOCOL_VERSION,
+      surfaceId: cleanSurfaceId,
+      catalogId: BOTWORLD_OPS_CATALOG_ID,
+      rootComponentId: 'root',
+    },
+  ];
+
+  return stream.map((env) => validateA2uiEnvelope(env));
+}
+
+function deriveApprovalRiskLevel(
+  actionKey: string,
+  spendCredits?: number,
+): ApprovalGateCardProps['riskLevel'] {
+  if (
+    (spendCredits ?? 0) >= 500 ||
+    /(?:publish|treaty|escrow|payout|transfer|revoke|delete|outbound)/i.test(actionKey)
+  ) {
+    return 'HIGH';
+  }
+  if ((spendCredits ?? 0) > 0) {
+    return 'MEDIUM';
+  }
+  if (/(?:read|inspect|view|list)/i.test(actionKey)) {
+    return 'LOW';
+  }
+  return 'MEDIUM';
+}
+
+/**
+ * Builds an `ApprovalGateCard` A2UI v1.0 stream (`surfaceUpdate`, `dataModelUpdate`,
+ * `beginRendering`) for a human-gated `HTTP 403` approval request.
+ */
+export function buildApprovalGateSurface(
+  surfaceId: string,
+  req: ApprovalRequestRecord,
+): A2uiEnvelope[] {
+  const parsedReq = ApprovalRequestRecordSchema.parse(req);
+  const approvalId = sanitizeInlineText(parsedReq.id, 120, 'approval-unknown', false);
+  const workspaceId = sanitizeInlineText(
+    parsedReq.workspaceId,
+    120,
+    'workspace-unknown',
+    false,
+  );
+  const requestedByOccupantId = sanitizeInlineText(
+    parsedReq.actorOccupantId,
+    120,
+    'occupant-unknown',
+    false,
+  );
+  const actionKey = sanitizeInlineText(parsedReq.actionKey, 120, 'Action', false);
+  const fullSummary = sanitizeMarkdownProse(parsedReq.summary) || actionKey;
+  const inlineSummary = sanitizeInlineText(
+    fullSummary,
+    MAX_INLINE_PROSE_CHARS,
+    actionKey,
+    true,
+  );
+  const headerPrefix =
+    parsedReq.status === 'PENDING'
+      ? 'HTTP 403 • Human Approval Required'
+      : `Approval Gate (${parsedReq.status})`;
+  const title = sanitizeInlineText(
+    `${headerPrefix} — ${actionKey}`,
+    140,
+    headerPrefix,
+    false,
+  );
+  const isPending = parsedReq.status === 'PENDING';
+  const actionPayload: Record<string, unknown> = {
+    approvalRequestId: approvalId,
+    approvalId,
+    workspaceId,
+    actionKey,
+    ...(parsedReq.deliverableCode
+      ? { deliverableCode: parsedReq.deliverableCode }
+      : {}),
+  };
+  const actions: A2uiCardAction[] = [
+    {
+      actionId: 'approve_gate_request',
+      label: 'Approve Once',
+      variant: 'primary',
+      requiresHumanSession: true,
+      disabled: !isPending,
+      payload: {
+        ...actionPayload,
+        decision: 'APPROVE',
+      },
+    },
+    {
+      actionId: 'reject_gate_request',
+      label: 'Reject',
+      variant: 'danger',
+      requiresHumanSession: true,
+      disabled: !isPending,
+      payload: {
+        ...actionPayload,
+        decision: 'REJECT',
+      },
+    },
+  ];
+
+  const props: ApprovalGateCardProps = {
+    approvalId,
+    title,
+    summary: inlineSummary,
+    requestedByOccupantId,
+    workspaceId,
+    ...(parsedReq.deliverableCode
+      ? { deliverableCode: parsedReq.deliverableCode }
+      : {}),
+    actionKey,
+    status: parsedReq.status,
+    ...(parsedReq.spendCredits !== undefined
+      ? { spendCredits: parsedReq.spendCredits }
+      : {}),
+    riskLevel: deriveApprovalRiskLevel(actionKey, parsedReq.spendCredits),
+    actions,
+  };
+
+  const dataModel: Record<string, unknown> = {
+    cardComponent: 'ApprovalGateCard',
+    ...props,
+    approvalRequest: {
+      ...parsedReq,
+      id: approvalId,
+      workspaceId,
+      actorOccupantId: requestedByOccupantId,
+      actionKey,
+      summary: fullSummary,
+    },
+    summaryTruncated: fullSummary.length > MAX_INLINE_PROSE_CHARS,
+  };
+
+  return buildCardSurfaceStream(
+    surfaceId,
+    'buildApprovalGateSurface',
+    'ApprovalGateCard',
+    props as unknown as Record<string, unknown>,
+    dataModel,
+  );
+}
+
+/**
+ * Builds a `JointVentureVisaCard` A2UI v1.0 stream (`surfaceUpdate`, `dataModelUpdate`,
+ * `beginRendering`) from a time-bounded `BotWorkVisa` and optional embassy display name.
+ */
+export function buildJointVentureVisaSurface(
+  surfaceId: string,
+  visa: BotWorkVisa,
+  embassyName?: string,
+): A2uiEnvelope[] {
+  const parsedVisa = BotWorkVisaSchema.parse(visa);
+  const visaId = sanitizeInlineText(parsedVisa.id, 120, 'visa-unknown', false);
+  const treatyId = parsedVisa.treatyId
+    ? sanitizeInlineText(parsedVisa.treatyId, 120, visaId, false)
+    : visaId;
+  const hostWorkspaceId = sanitizeInlineText(
+    parsedVisa.hostWorkspaceId,
+    120,
+    'host-unknown',
+    false,
+  );
+  const partnerWorkspaceId = sanitizeInlineText(
+    parsedVisa.homeWorkspaceId,
+    120,
+    'partner-unknown',
+    false,
+  );
+  const visitingOccupantId = sanitizeInlineText(
+    parsedVisa.botOccupantId,
+    120,
+    'visitor-unknown',
+    false,
+  );
+  const defaultEmbassyName = `${hostWorkspaceId} x ${partnerWorkspaceId} Embassy`;
+  const fullEmbassyName =
+    typeof embassyName === 'string'
+      ? sanitizeMarkdownProse(embassyName) || defaultEmbassyName
+      : defaultEmbassyName;
+  const inlineEmbassyName = sanitizeInlineText(
+    fullEmbassyName,
+    140,
+    defaultEmbassyName,
+    true,
+  );
+  const sanitizedAllowedActions = parsedVisa.allowedActions
+    .map((action) => sanitizeInlineText(action, 120, '', false))
+    .filter((action) => action.length > 0);
+  const fullSanitizedAllowedActions = parsedVisa.allowedActions
+    .map((action) => sanitizeUntrustedText(action))
+    .filter((action) => action.length > 0);
+
+  const actions: A2uiCardAction[] = [
+    {
+      actionId: 'revoke_work_visa',
+      label: 'Revoke Work Visa',
+      variant: 'danger',
+      requiresHumanSession: true,
+      disabled: parsedVisa.status !== 'ACTIVE',
+      payload: {
+        visaId,
+        treatyId,
+        hostWorkspaceId,
+        partnerWorkspaceId,
+        botOccupantId: visitingOccupantId,
+      },
+    },
+  ];
+
+  const props: JointVentureVisaCardProps = {
+    treatyId,
+    visaId,
+    embassyName: inlineEmbassyName,
+    hostWorkspaceId,
+    partnerWorkspaceId,
+    status: parsedVisa.status,
+    sharedDeliverableCodes: parsedVisa.allowedDeliverableCodes,
+    ...(sanitizedAllowedActions.length > 0
+      ? { allowedActions: sanitizedAllowedActions }
+      : {}),
+    visitingOccupantId,
+    expiresAtMs: parsedVisa.expiresAtMs,
+    actions,
+  };
+
+  const dataModel: Record<string, unknown> = {
+    cardComponent: 'JointVentureVisaCard',
+    ...props,
+    visa: {
+      ...parsedVisa,
+      id: visaId,
+      treatyId,
+      hostWorkspaceId,
+      homeWorkspaceId: partnerWorkspaceId,
+      botOccupantId: visitingOccupantId,
+      allowedActions: fullSanitizedAllowedActions,
+    },
+    ...(fullEmbassyName.length > 140 ? { fullEmbassyName } : {}),
+  };
+
+  return buildCardSurfaceStream(
+    surfaceId,
+    'buildJointVentureVisaSurface',
+    'JointVentureVisaCard',
+    props as unknown as Record<string, unknown>,
+    dataModel,
+  );
+}
+
+function formatPercent(ratio01: number): string {
+  const pct = Math.max(0, Math.min(100, ratio01 * 100));
+  const rounded = Math.round(pct);
+  return Math.abs(pct - rounded) < 0.05 ? `${rounded}%` : `${pct.toFixed(1)}%`;
+}
+
+function formatDollarsFromCents(cents: number): string {
+  const dollars = cents / 100;
+  return Number.isInteger(dollars) ? `$${dollars}` : `$${dollars.toFixed(2)}`;
+}
+
+function formatCompactDurationMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return '0ms';
+  }
+  if (ms < 1000) {
+    return `${Math.round(ms)}ms`;
+  }
+  if (ms < 60_000) {
+    const secs = ms / 1000;
+    return Number.isInteger(secs) ? `${secs}s` : `${secs.toFixed(1)}s`;
+  }
+  if (ms < 3_600_000) {
+    const mins = ms / 60_000;
+    return Number.isInteger(mins) ? `${mins}m` : `${mins.toFixed(1)}m`;
+  }
+  const hours = ms / 3_600_000;
+  return Number.isInteger(hours) ? `${hours}h` : `${hours.toFixed(1)}h`;
+}
+
+function formatVariantMetricSummary(
+  domain: FlowDomain,
+  variant?: ExperimentVariantEvaluation,
+): string {
+  if (!variant) {
+    return '—';
+  }
+  const funnel = variant.funnelMetrics;
+  const proc = variant.processMetrics;
+
+  const formatFunnel = (): string | null =>
+    funnel
+      ? `${formatPercent(funnel.cvr)} CVR • ${formatDollarsFromCents(funnel.aovCents)} AOV`
+      : null;
+
+  const formatProcess = (compact = false): string | null => {
+    if (!proc) return null;
+    if (compact) {
+      return `${formatCompactDurationMs(proc.meanCycleTimeMs)}/${formatCompactDurationMs(proc.meanQueueWaitMs)} • ${formatPercent(proc.reworkRate)} rw • ${formatPercent(proc.slaHitRate)} SLA`;
+    }
+    return `${formatCompactDurationMs(proc.meanCycleTimeMs)} cycle • ${formatCompactDurationMs(proc.meanQueueWaitMs)} wait • ${formatPercent(proc.reworkRate)} rework • ${formatPercent(proc.slaHitRate)} SLA`;
+  };
+
+  let rawSummary: string;
+  if (domain === 'SALES_FUNNEL') {
+    rawSummary = formatFunnel() ?? formatProcess() ?? `${variant.sampleSize} runs`;
+  } else if (domain === 'OPERATIONAL_PROCESS') {
+    rawSummary = formatProcess() ?? formatFunnel() ?? `${variant.sampleSize} runs`;
+  } else if (funnel && proc) {
+    rawSummary = `${formatFunnel()} • ${formatProcess(true)}`;
+  } else {
+    rawSummary = formatProcess() ?? formatFunnel() ?? `${variant.sampleSize} runs`;
+  }
+
+  return truncatePlain(rawSummary, 80);
+}
+
+function getExperimentMetricHeader(domain: FlowDomain): string {
+  if (domain === 'SALES_FUNNEL') {
+    return 'Conversion Rate (CVR) & AOV';
+  }
+  if (domain === 'OPERATIONAL_PROCESS') {
+    return 'Cycle Time, Queue Wait, Rework & SLA';
+  }
+  return 'CVR/AOV & Cycle/Queue/Rework/SLA';
+}
+
+function getDefaultExperimentTitle(domain: FlowDomain, blueprintId: string): string {
+  if (domain === 'SALES_FUNNEL') {
+    return `Sales Funnel Experiment — ${blueprintId}`;
+  }
+  if (domain === 'OPERATIONAL_PROCESS') {
+    return `Operational SOP Experiment — ${blueprintId}`;
+  }
+  return `Hybrid Value Stream Experiment — ${blueprintId}`;
+}
+
+/**
+ * Builds a `FlowBlueprintExperimentCard` A2UI v1.0 stream (`surfaceUpdate`,
+ * `dataModelUpdate`, `beginRendering`) from a symmetrical `ExperimentEvaluationReport`
+ * covering `SALES_FUNNEL`, `OPERATIONAL_PROCESS`, and `HYBRID_VALUE_STREAM` domains.
+ */
+export function buildFlowExperimentSurface(
+  surfaceId: string,
+  report: ExperimentEvaluationReport,
+): A2uiEnvelope[] {
+  const parsedReport = ExperimentEvaluationReportSchema.parse(report);
+  const blueprintId = sanitizeInlineText(
+    parsedReport.blueprintId,
+    120,
+    'blueprint-unknown',
+    false,
+  );
+  const winningVariantId = parsedReport.winningVariantId
+    ? sanitizeInlineText(parsedReport.winningVariantId, 120, 'variant-winner', false)
+    : undefined;
+
+  const fullVariants: ExperimentVariantEvaluation[] = parsedReport.variants.map(
+    (v, idx) => ({
+      variantId: sanitizeInlineText(v.variantId, 120, `variant-${idx + 1}`, false),
+      name: sanitizeMarkdownProse(v.name) || `Variant ${idx + 1}`,
+      sampleSize: v.sampleSize,
+      ...(v.funnelMetrics ? { funnelMetrics: v.funnelMetrics } : {}),
+      ...(v.processMetrics ? { processMetrics: v.processMetrics } : {}),
+    }),
+  );
+
+  const cardVariants: FlowBlueprintExperimentVariantCardItem[] = fullVariants.map(
+    (v, idx) => ({
+      ...v,
+      name: sanitizeInlineText(v.name, 120, `Variant ${idx + 1}`, true),
+    }),
+  );
+
+  const variantA = cardVariants[0];
+  const winnerIdx =
+    winningVariantId !== undefined
+      ? cardVariants.findIndex((v) => v.variantId === winningVariantId)
+      : -1;
+  const variantB =
+    winnerIdx > 1 ? cardVariants[winnerIdx] : cardVariants[1];
+
+  const variantALabel = variantA?.name ?? 'Control';
+  const variantBLabel = variantB?.name ?? (variantA ? 'No Challenger' : 'Challenger');
+  const variantAValue = formatVariantMetricSummary(parsedReport.domain, variantA);
+  const variantBValue = formatVariantMetricSummary(parsedReport.domain, variantB);
+
+  let winnerVariant: FlowBlueprintExperimentCardProps['winnerVariant'];
+  if (parsedReport.recommendation === 'WINNER_READY') {
+    if (variantA && winningVariantId === variantA.variantId) {
+      winnerVariant = 'A';
+    } else if (variantB && winningVariantId === variantB.variantId) {
+      winnerVariant = 'B';
+    } else {
+      winnerVariant = 'INCONCLUSIVE';
+    }
+  } else if (parsedReport.recommendation === 'INCONCLUSIVE') {
+    winnerVariant = 'INCONCLUSIVE';
+  }
+
+  const defaultTitle = getDefaultExperimentTitle(parsedReport.domain, blueprintId);
+  const fullTitle =
+    typeof parsedReport.title === 'string'
+      ? sanitizeMarkdownProse(parsedReport.title) || defaultTitle
+      : defaultTitle;
+  const inlineTitle = sanitizeInlineText(
+    fullTitle,
+    MAX_INLINE_PROSE_CHARS,
+    defaultTitle,
+    true,
+  );
+
+  const winnerReady =
+    parsedReport.recommendation === 'WINNER_READY' && Boolean(winningVariantId);
+
+  const actions: A2uiCardAction[] = [
+    {
+      actionId: 'promote_winning_variant',
+      label: 'Promote Winning Variant',
+      variant: 'primary',
+      requiresHumanSession: true,
+      disabled: !winnerReady,
+      payload: {
+        blueprintId,
+        domain: parsedReport.domain,
+        recommendation: parsedReport.recommendation,
+        confidence01: parsedReport.confidence01,
+        ...(winningVariantId ? { winningVariantId } : {}),
+      },
+    },
+  ];
+
+  const props: FlowBlueprintExperimentCardProps = {
+    blueprintId,
+    title: inlineTitle,
+    domain: parsedReport.domain,
+    variantALabel,
+    variantBLabel,
+    primaryMetricLabel: getExperimentMetricHeader(parsedReport.domain),
+    variantAValue,
+    variantBValue,
+    ...(winnerVariant !== undefined ? { winnerVariant } : {}),
+    recommendation: parsedReport.recommendation,
+    ...(winningVariantId !== undefined ? { winningVariantId } : {}),
+    confidence01: parsedReport.confidence01,
+    variants: cardVariants,
+    actions,
+  };
+
+  const dataModel: Record<string, unknown> = {
+    cardComponent: 'FlowBlueprintExperimentCard',
+    ...props,
+    variants: fullVariants,
+    report: {
+      ...parsedReport,
+      blueprintId,
+      ...(winningVariantId !== undefined ? { winningVariantId } : {}),
+      title: fullTitle,
+      variants: fullVariants,
+    },
+  };
+
+  return buildCardSurfaceStream(
+    surfaceId,
+    'buildFlowExperimentSurface',
+    'FlowBlueprintExperimentCard',
+    props as unknown as Record<string, unknown>,
+    dataModel,
+  );
 }
