@@ -372,6 +372,15 @@ function setMaterialOpacity(
   }
 }
 
+function refreshInstancedBounds(mesh: THREE.InstancedMesh): void {
+  mesh.boundingSphere = null;
+  mesh.boundingBox = null;
+  if (mesh.count > 0) {
+    mesh.computeBoundingSphere();
+    mesh.computeBoundingBox();
+  }
+}
+
 function disposeObjectTree(root: THREE.Object3D): void {
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
@@ -720,9 +729,11 @@ export class CivicWorldController {
     if (this.chunkPlatesMesh.instanceColor) {
       this.chunkPlatesMesh.instanceColor.needsUpdate = true;
     }
+    refreshInstancedBounds(this.chunkPlatesMesh);
 
     this.decorativeBuildingsMesh.count = buildingIdx;
     this.decorativeBuildingsMesh.instanceMatrix.needsUpdate = true;
+    refreshInstancedBounds(this.decorativeBuildingsMesh);
 
     stratum0.add(
       this.chunkPlatesMesh,
@@ -753,6 +764,7 @@ export class CivicWorldController {
     if (this.amenityPavilionsMesh.instanceColor) {
       this.amenityPavilionsMesh.instanceColor.needsUpdate = true;
     }
+    refreshInstancedBounds(this.amenityPavilionsMesh);
 
     // L-1: Four subterranean utility grid conduits.
     UTILITY_GRID_KINDS.forEach((grid, idx) => {
@@ -770,6 +782,7 @@ export class CivicWorldController {
     if (this.utilityConduitsMesh.instanceColor) {
       this.utilityConduitsMesh.instanceColor.needsUpdate = true;
     }
+    refreshInstancedBounds(this.utilityConduitsMesh);
     stratumMinus1.add(this.utilityConduitsMesh);
 
     // L+1: Elevated Bot Metro Rail loop + Pneumatic Capsule Tube loop.
@@ -801,6 +814,7 @@ export class CivicWorldController {
     }
     this.droneCorridorsMesh.count = 2;
     this.droneCorridorsMesh.instanceMatrix.needsUpdate = true;
+    refreshInstancedBounds(this.droneCorridorsMesh);
 
     this.scratchPos.set(-22, 0, -22);
     this.scratchQuat.identity();
@@ -809,8 +823,10 @@ export class CivicWorldController {
     this.courierDronesMesh.setMatrixAt(0, this.scratchMatrix);
     this.courierDronesMesh.count = 1;
     this.courierDronesMesh.instanceMatrix.needsUpdate = true;
+    refreshInstancedBounds(this.courierDronesMesh);
 
     stratumPlus2.add(this.droneCorridorsMesh, this.courierDronesMesh);
+    this.scene.updateMatrixWorld(true);
   }
 
   private populateLoopSegments(
@@ -840,6 +856,7 @@ export class CivicWorldController {
     }
     mesh.count = segments;
     mesh.instanceMatrix.needsUpdate = true;
+    refreshInstancedBounds(mesh);
   }
 
   getScene(): THREE.Scene {
@@ -900,11 +917,7 @@ export class CivicWorldController {
       this.focusPoint.y + 5.5,
       this.focusPoint.z + 14,
     );
-    this.streetCamera.lookAt(
-      this.focusPoint.x,
-      this.focusPoint.y + 1.5,
-      this.focusPoint.z,
-    );
+    this.streetCamera.lookAt(this.focusPoint);
     this.streetCamera.updateMatrixWorld();
   }
 
@@ -972,7 +985,10 @@ export class CivicWorldController {
     for (const item of items) {
       const alert = alertByCode.get(item.code);
       const existing = this.deliverables.get(item.code);
-      const progress01 = existing ? existing.progress01 : computeStageProgress01(item.stage);
+      const progress01 =
+        existing && existing.stage === item.stage
+          ? existing.progress01
+          : computeStageProgress01(item.stage);
       const worldPos = this.computeCapsuleWorldPosition(progress01, next.size);
       next.set(item.code, {
         code: item.code,
@@ -1023,6 +1039,7 @@ export class CivicWorldController {
     if (this.deliverableCapsulesMesh.instanceColor) {
       this.deliverableCapsulesMesh.instanceColor.needsUpdate = true;
     }
+    refreshInstancedBounds(this.deliverableCapsulesMesh);
 
     const uniqueCodes: string[] = [];
     const seenCodes = new Set<string>();
@@ -1059,6 +1076,7 @@ export class CivicWorldController {
 
     this.bottleneckMarkersMesh.count = bottleneckCount;
     this.bottleneckMarkersMesh.instanceMatrix.needsUpdate = true;
+    refreshInstancedBounds(this.bottleneckMarkersMesh);
   }
 
   private refreshDeliverableVisibility(): void {
@@ -1080,29 +1098,39 @@ export class CivicWorldController {
       bottleneckByCode.set(alert.deliverableCode, alert);
     }
 
+    const capsuleByCode = new Map<string, PneumaticCapsuleState>();
     for (const capsule of tick.capsules) {
-      const existing = this.deliverables.get(capsule.deliverableCode);
-      const alert = bottleneckByCode.get(capsule.deliverableCode);
-      const isBottlenecked = capsule.isBottlenecked || Boolean(alert);
-      if (existing) {
+      capsuleByCode.set(capsule.deliverableCode, capsule);
+    }
+
+    for (const [code, existing] of this.deliverables) {
+      const capsule = capsuleByCode.get(code);
+      const alert = bottleneckByCode.get(code);
+      if (capsule) {
         existing.stage = capsule.stage;
         existing.progress01 = capsule.progress01;
-        existing.isBottlenecked = isBottlenecked;
-        existing.queueWaitMs = alert?.queueWaitMs;
-      } else {
-        this.deliverables.set(capsule.deliverableCode, {
-          code: capsule.deliverableCode,
-          title: capsule.deliverableCode,
-          stage: capsule.stage,
-          progress01: capsule.progress01,
-          isBottlenecked,
-          queueWaitMs: alert?.queueWaitMs,
-          worldPos: this.computeCapsuleWorldPosition(
-            capsule.progress01,
-            this.deliverables.size,
-          ),
-        });
       }
+      existing.isBottlenecked = Boolean(alert) || Boolean(capsule?.isBottlenecked);
+      existing.queueWaitMs = alert?.queueWaitMs;
+    }
+
+    for (const capsule of tick.capsules) {
+      if (this.deliverables.has(capsule.deliverableCode)) {
+        continue;
+      }
+      const alert = bottleneckByCode.get(capsule.deliverableCode);
+      this.deliverables.set(capsule.deliverableCode, {
+        code: capsule.deliverableCode,
+        title: capsule.deliverableCode,
+        stage: capsule.stage,
+        progress01: capsule.progress01,
+        isBottlenecked: capsule.isBottlenecked || Boolean(alert),
+        queueWaitMs: alert?.queueWaitMs,
+        worldPos: this.computeCapsuleWorldPosition(
+          capsule.progress01,
+          this.deliverables.size,
+        ),
+      });
     }
 
     this.bottleneckAlerts = tick.bottlenecks.map((alert) => ({ ...alert }));
@@ -1130,6 +1158,7 @@ export class CivicWorldController {
     this.metroTramsMesh.count = count;
     this.metroTramsMesh.visible = count > 0 && LENS_VISUAL_CONFIG[this.activeLens].metroVisible;
     this.metroTramsMesh.instanceMatrix.needsUpdate = true;
+    refreshInstancedBounds(this.metroTramsMesh);
   }
 
   /**
@@ -1215,6 +1244,7 @@ export class CivicWorldController {
       }
       this.citizenLodMesh.count = 0;
       this.citizenLodMesh.visible = false;
+      refreshInstancedBounds(this.citizenLodMesh);
       return;
     }
 
@@ -1258,6 +1288,7 @@ export class CivicWorldController {
     if (this.citizenLodMesh.instanceColor) {
       this.citizenLodMesh.instanceColor.needsUpdate = true;
     }
+    refreshInstancedBounds(this.citizenLodMesh);
   }
 
   /** Jumps camera focus immediately to a target ID (`DLV-*`, amenity, zone, or citizen), target object, or coords. */

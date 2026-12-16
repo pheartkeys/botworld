@@ -269,4 +269,243 @@ describe('CivicWorldController X-Ray Lens & Cmd+K Transit Pass', () => {
     fireEvent.keyDown(input, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('refreshes InstancedMesh bounding spheres for frustum culling and raycasting after dynamic moves', () => {
+    const world = new CivicWorldController({ initialCameraMode: 'ISOMETRIC_CAMPUS' });
+    const scene = world.getScene();
+    const capsulesMesh = scene.getObjectByName(
+      'DeliverableCapsulesInstanced',
+    ) as THREE.InstancedMesh;
+    const bottleneckMesh = scene.getObjectByName(
+      'BottleneckMarkersInstanced',
+    ) as THREE.InstancedMesh;
+    const tramsMesh = scene.getObjectByName('MetroTramsInstanced') as THREE.InstancedMesh;
+    const citizenLodMesh = scene.getObjectByName('CitizenLodInstanced') as THREE.InstancedMesh;
+
+    const buildFrustum = (cam: THREE.Camera): THREE.Frustum => {
+      cam.updateMatrixWorld();
+      const projScreenMatrix = new THREE.Matrix4().multiplyMatrices(
+        cam.projectionMatrix,
+        cam.matrixWorldInverse,
+      );
+      return new THREE.Frustum().setFromProjectionMatrix(projScreenMatrix);
+    };
+
+    // Initial sync at BRIEFED (progress01 = 0 -> world (+19, 8, 0)).
+    world.syncDeliverables(
+      [
+        {
+          id: 'd-1',
+          workspaceId: 'ws-1',
+          code: 'DLV-101',
+          title: 'Dynamic Capsule',
+          stage: 'BRIEFED',
+          stageEnteredAtMs: 1000,
+          createdAtMs: 500,
+        },
+      ],
+      [{ deliverableCode: 'DLV-101', stage: 'BRIEFED', queueWaitMs: 660_000 }],
+    );
+
+    // Seed initial cached bounding spheres via Frustum + Raycaster.
+    const isoFrustum = buildFrustum(world.getActiveCamera());
+    expect(isoFrustum.intersectsObject(capsulesMesh)).toBe(true);
+    expect(isoFrustum.intersectsObject(bottleneckMesh)).toBe(true);
+    expect(isoFrustum.intersectsObject(tramsMesh)).toBe(true);
+
+    // Move DLV-101 to opposite side of L+1 loop and tram to progress01 = 0.5 (-28, 8, 0).
+    world.applyCivicTick({
+      weather: 'CLEAR',
+      metroTrams: [
+        { tramId: 'metro-tram-1', lineName: 'Civic Loop', stratum: 'L+1', progress01: 0.5 },
+      ],
+      capsules: [
+        {
+          deliverableCode: 'DLV-101',
+          stage: 'POLICY_OR_HUMAN_REVIEW',
+          stratum: 'L+1',
+          progress01: 0.5,
+          isBottlenecked: true,
+        },
+      ],
+      bottlenecks: [
+        { deliverableCode: 'DLV-101', stage: 'POLICY_OR_HUMAN_REVIEW', queueWaitMs: 660_000 },
+      ],
+    });
+
+    world.setCameraMode('STREET_THIRD_PERSON');
+    expect(world.focusTarget('DLV-101')).toBe(true);
+
+    const streetCam = world.getActiveCamera();
+    const capsuleFrustum = buildFrustum(streetCam);
+    expect(capsuleFrustum.intersectsObject(capsulesMesh)).toBe(true);
+    expect(capsuleFrustum.intersectsObject(bottleneckMesh)).toBe(true);
+
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(new THREE.Vector2(0, 0), streetCam);
+    const capsuleHits = raycaster.intersectObject(capsulesMesh, false);
+    expect(capsuleHits.length).toBeGreaterThan(0);
+    expect(capsuleHits[0]?.instanceId).toBe(0);
+
+    const dlvFocus = world.getSceneStateSummary().focusPoint;
+    const bottleneckRingDir = new THREE.Vector3(dlvFocus.x + 0.88, dlvFocus.y, dlvFocus.z)
+      .sub(streetCam.position)
+      .normalize();
+    raycaster.set(streetCam.position, bottleneckRingDir);
+    const bottleneckHits = raycaster.intersectObject(bottleneckMesh, false);
+    expect(bottleneckHits.length).toBeGreaterThan(0);
+    expect(bottleneckHits[0]?.instanceId).toBe(0);
+
+    // Verify moved metro tram at (-28, 8, 0) is inside frustum and raycastable.
+    expect(world.focusTarget({ x: -28, y: 0.45, z: 0, stratum: 'L+1' })).toBe(true);
+    const tramFrustum = buildFrustum(world.getActiveCamera());
+    expect(tramFrustum.intersectsObject(tramsMesh)).toBe(true);
+    raycaster.setFromCamera(new THREE.Vector2(0, 0), world.getActiveCamera());
+    expect(raycaster.intersectObject(tramsMesh, false).length).toBeGreaterThan(0);
+
+    // Verify LOD citizen boundingSphere updates when off-focus LOD citizens relocate far away.
+    expect(world.focusTarget({ x: 0, y: 0, z: 0 })).toBe(true);
+    const makeCitizens = (lodX: number): ConnectedCitizen[] => [
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        occupantId: `core-${idx}`,
+        displayName: `Core ${idx}`,
+        kind: 'WORKSPACE_BOT' as const,
+        x: idx * 0.5,
+        y: 0,
+        z: 0,
+        rotY: 0,
+        stratum: 'L0' as const,
+      })),
+      {
+        occupantId: 'lod-traveler',
+        displayName: 'LOD Traveler',
+        kind: 'WORKSPACE_BOT' as const,
+        x: lodX,
+        y: 0,
+        z: 0,
+        rotY: 0,
+        stratum: 'L0' as const,
+      },
+    ];
+
+    world.syncCitizens(makeCitizens(45));
+    const lodProbeCam = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 400);
+    lodProbeCam.position.set(45, 0.9, 10);
+    lodProbeCam.lookAt(45, 0.9, 0);
+    expect(buildFrustum(lodProbeCam).intersectsObject(citizenLodMesh)).toBe(true);
+
+    world.syncCitizens(makeCitizens(-90));
+    lodProbeCam.position.set(-90, 0.9, 10);
+    lodProbeCam.lookAt(-90, 0.9, 0);
+    expect(buildFrustum(lodProbeCam).intersectsObject(citizenLodMesh)).toBe(true);
+    raycaster.setFromCamera(new THREE.Vector2(0, 0), lodProbeCam);
+    const lodHits = raycaster.intersectObject(citizenLodMesh, false);
+    expect(lodHits.length).toBeGreaterThan(0);
+    expect(lodHits[0]?.instanceId).toBe(0);
+
+    world.dispose();
+  });
+
+  it('recomputes progress01 on stage change and reconciles cleared bottlenecks across all deliverables in applyCivicTick', () => {
+    const world = new CivicWorldController();
+    const scene = world.getScene();
+    const capsulesMesh = scene.getObjectByName(
+      'DeliverableCapsulesInstanced',
+    ) as THREE.InstancedMesh;
+    const bottleneckMesh = scene.getObjectByName(
+      'BottleneckMarkersInstanced',
+    ) as THREE.InstancedMesh;
+
+    world.syncDeliverables(
+      [
+        {
+          id: 'd-1',
+          workspaceId: 'ws-1',
+          code: 'DLV-101',
+          title: 'Stage Mover',
+          stage: 'BRIEFED',
+          stageEnteredAtMs: 1000,
+          createdAtMs: 500,
+        },
+        {
+          id: 'd-2',
+          workspaceId: 'ws-1',
+          code: 'DLV-419',
+          title: 'Cleared Bottleneck',
+          stage: 'POLICY_OR_HUMAN_REVIEW',
+          stageEnteredAtMs: 2000,
+          createdAtMs: 600,
+        },
+      ],
+      [{ deliverableCode: 'DLV-419', stage: 'POLICY_OR_HUMAN_REVIEW', queueWaitMs: 660_000 }],
+    );
+
+    const initialMatrix = new THREE.Matrix4();
+    capsulesMesh.getMatrixAt(0, initialMatrix);
+    const initialPos = new THREE.Vector3().setFromMatrixPosition(initialMatrix);
+
+    // Advance DLV-101 stage via syncDeliverables and confirm its capsule position moves beyond BRIEFED.
+    world.syncDeliverables(
+      [
+        {
+          id: 'd-1',
+          workspaceId: 'ws-1',
+          code: 'DLV-101',
+          title: 'Stage Mover',
+          stage: 'FIELD_MEASURED',
+          stageEnteredAtMs: 3000,
+          createdAtMs: 500,
+        },
+        {
+          id: 'd-2',
+          workspaceId: 'ws-1',
+          code: 'DLV-419',
+          title: 'Cleared Bottleneck',
+          stage: 'POLICY_OR_HUMAN_REVIEW',
+          stageEnteredAtMs: 2000,
+          createdAtMs: 600,
+        },
+      ],
+      [{ deliverableCode: 'DLV-419', stage: 'POLICY_OR_HUMAN_REVIEW', queueWaitMs: 660_000 }],
+    );
+
+    const updatedMatrix = new THREE.Matrix4();
+    capsulesMesh.getMatrixAt(0, updatedMatrix);
+    const updatedPos = new THREE.Vector3().setFromMatrixPosition(updatedMatrix);
+    expect(updatedPos.distanceTo(initialPos)).toBeGreaterThan(5);
+
+    // Tick clears bottlenecks without listing DLV-419 in tick.capsules.
+    world.applyCivicTick({
+      weather: 'CLEAR',
+      metroTrams: [],
+      capsules: [
+        {
+          deliverableCode: 'DLV-101',
+          stage: 'FIELD_MEASURED',
+          stratum: 'L+1',
+          progress01: 6 / 7,
+          isBottlenecked: false,
+        },
+      ],
+      bottlenecks: [],
+    });
+
+    expect(world.getSceneStateSummary().highlightedBottleneckCodes).toEqual([]);
+    expect(bottleneckMesh.count).toBe(0);
+    expect(bottleneckMesh.visible).toBe(false);
+
+    const capsuleColor = new THREE.Color();
+    capsulesMesh.getColorAt(1, capsuleColor);
+    const expectedHealthyCyan = new THREE.Color('#38bdf8');
+    expect(capsuleColor.r).toBeCloseTo(expectedHealthyCyan.r, 4);
+    expect(capsuleColor.g).toBeCloseTo(expectedHealthyCyan.g, 4);
+    expect(capsuleColor.b).toBeCloseTo(expectedHealthyCyan.b, 4);
+
+    const clearedTarget = world.getTransitTargets().find((t) => t.id === 'DLV-419');
+    expect(clearedTarget).toBeDefined();
+    expect(clearedTarget?.isBottlenecked).toBe(false);
+    expect(clearedTarget?.queueWaitMs).toBeUndefined();
+
+    world.dispose();
+  });
 });
