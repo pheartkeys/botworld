@@ -205,11 +205,48 @@ function checkTenantGatedToolHttpAuth(
     return null;
   }
 
+  if (toolName === 'federation.transfer_deliverable') {
+    if (!authenticated || !principal || !principal.occupantId.trim()) {
+      return {
+        statusCode: 401,
+        response: buildJsonRpcError(
+          id,
+          -32001,
+          'Authentication required for federation.transfer_deliverable',
+          { code: 'AUTHENTICATION_REQUIRED' },
+        ),
+      };
+    }
+
+    const requestedTargetWorkspaceId =
+      typeof rawArgs.targetWorkspaceId === 'string'
+        ? rawArgs.targetWorkspaceId.trim()
+        : undefined;
+
+    if (
+      !principal.workspaceId ||
+      (requestedTargetWorkspaceId &&
+        requestedTargetWorkspaceId !== principal.workspaceId)
+    ) {
+      return {
+        statusCode: 403,
+        response: buildJsonRpcError(
+          id,
+          -32003,
+          'Authenticated principal is not authorized for the requested workspace',
+          { code: 'WORKSPACE_MISMATCH' },
+        ),
+      };
+    }
+
+    return null;
+  }
+
   if (toolName !== 'deliverables.inspect') {
     return null;
   }
 
-  if (!authenticated || !principal) {
+  if (!authenticated || !principal || !principal.occupantId.trim()) {
     return {
       statusCode: 401,
       response: buildJsonRpcError(
@@ -219,6 +256,12 @@ function checkTenantGatedToolHttpAuth(
         { code: 'AUTHENTICATION_REQUIRED' },
       ),
     };
+  }
+
+  const requestedVisaId =
+    typeof rawArgs.visaId === 'string' ? rawArgs.visaId.trim() : '';
+  if (requestedVisaId.length > 0) {
+    return null;
   }
 
   const requestedWorkspaceId =
