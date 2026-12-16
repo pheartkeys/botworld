@@ -7,10 +7,12 @@ import {
   type CameraMode,
   type ChunkCoord,
   type CivicLensMode,
+  type CollarIndicator,
   type ConnectedCitizen,
   type DeliverableBottleneckAlert,
   type DeliverableRecord,
   type DeliverableStage,
+  type FlowDomain,
   type MetroTramState,
   type PneumaticCapsuleState,
   type TelemetryWeather,
@@ -20,7 +22,7 @@ import {
   type ZoneKind,
 } from '@botworld/shared';
 import { FrameQualityGovernor, MAX_DRAW_CALL_BUDGET, type FrameSampleOutput } from './governor.js';
-import { buildCitizenAvatarGroup } from './pets-geometry.js';
+import { buildCitizenAvatarGroup, setCitizenCollarAlert } from './pets-geometry.js';
 
 /** Canonical vertical elevations (world units) for BotWorld's 4 civic strata. */
 export const STRATUM_ELEVATIONS: Record<VerticalStratum, number> = {
@@ -47,6 +49,7 @@ const MAX_CAPSULE_CAPACITY = 256;
 const MAX_BOTTLENECK_CAPACITY = 256;
 const MAX_DETAILED_CITIZEN_GROUPS = 12;
 const MAX_CITIZEN_LOD_CAPACITY = 512;
+const MAX_BOULEVARD_SHOWROOM_CAPACITY = 64;
 const METRO_SEGMENT_COUNT = 24;
 const PNEUMATIC_SEGMENT_COUNT = 24;
 const DEFAULT_METRO_LOOP_PERIOD_MS = 45_000;
@@ -75,6 +78,12 @@ const UTILITY_COLOR_HEX: Record<UtilityGridKind, string> = {
 const UTILITY_STATUS_COLOR_HEX: Partial<Record<UtilityGridStatus, string>> = {
   BROWNOUT_FAILOVER: '#f59e0b',
   DEGRADED: '#ef4444',
+};
+
+const BOULEVARD_DOMAIN_COLOR_HEX: Record<FlowDomain, string> = {
+  SALES_FUNNEL: '#10b981',
+  OPERATIONAL_PROCESS: '#06b6d4',
+  HYBRID_VALUE_STREAM: '#8b5cf6',
 };
 
 interface LensVisualConfig {
@@ -186,6 +195,14 @@ export interface CivicSceneChunkSpec extends ChunkCoord {
   label?: string;
 }
 
+export interface BoulevardShowroomSpec {
+  slug: string;
+  title: string;
+  domain: FlowDomain;
+  parcelCode: string;
+  footTrafficScore: number;
+}
+
 export interface CivicTickInput {
   weather: TelemetryWeather;
   metroTrams: ReadonlyArray<MetroTramState>;
@@ -212,6 +229,7 @@ export interface CivicSceneSummary {
   strataNames: VerticalStratum[];
   citizenCount: number;
   deliverableCount: number;
+  boulevardShowroomCount: number;
   highlightedBottleneckCodes: string[];
   decorativeOpacity: number;
   estimatedDrawCalls: number;
@@ -434,6 +452,8 @@ export class CivicWorldController {
   private readonly bottleneckMaterial: THREE.MeshStandardMaterial;
   private readonly droneMaterial: THREE.MeshStandardMaterial;
   private readonly citizenLodMaterial: THREE.MeshStandardMaterial;
+  private readonly boulevardShowroomMaterial: THREE.MeshStandardMaterial;
+  private readonly boulevardBeaconMaterial: THREE.MeshStandardMaterial;
 
   private readonly chunkPlatesMesh: THREE.InstancedMesh;
   private readonly decorativeBuildingsMesh: THREE.InstancedMesh;
@@ -447,10 +467,14 @@ export class CivicWorldController {
   private readonly courierDronesMesh: THREE.InstancedMesh;
   private readonly citizenLodMesh: THREE.InstancedMesh;
   private readonly amenityPavilionsMesh: THREE.InstancedMesh;
+  private readonly boulevardGroup: THREE.Group;
+  private readonly boulevardShowroomsMesh: THREE.InstancedMesh;
+  private readonly boulevardShowroomBeaconsMesh: THREE.InstancedMesh;
   private readonly amenityGroups = new Map<string, THREE.Group>();
 
   private readonly citizens = new Map<string, SyncedCitizenEntry>();
   private readonly deliverables = new Map<string, TrackedDeliverableVisual>();
+  private readonly boulevardShowrooms: Array<BoulevardShowroomSpec & { worldPos: THREE.Vector3 }> = [];
   private readonly utilityStatuses = new Map<UtilityGridKind, UtilityGridStatus>();
   private readonly chunks: CivicSceneChunkSpec[];
   private bottleneckAlerts: DeliverableBottleneckAlert[] = [];
@@ -582,6 +606,18 @@ export class CivicWorldController {
     this.citizenLodMaterial = this.trackMaterial(
       new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.4, metalness: 0.15 }),
     );
+    this.boulevardShowroomMaterial = this.trackMaterial(
+      new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.35, metalness: 0.28 }),
+    );
+    this.boulevardBeaconMaterial = this.trackMaterial(
+      new THREE.MeshStandardMaterial({
+        color: '#ffffff',
+        emissive: '#0f172a',
+        emissiveIntensity: 0.25,
+        roughness: 0.22,
+        metalness: 0.4,
+      }),
+    );
 
     const chunkGeo = this.trackGeometry(new THREE.BoxGeometry(CHUNK_PLATE_SIZE, 0.5, CHUNK_PLATE_SIZE));
     this.chunkPlatesMesh = new THREE.InstancedMesh(
@@ -670,6 +706,31 @@ export class CivicWorldController {
     );
     this.amenityPavilionsMesh.name = 'AmenityPavilionsInstanced';
 
+    this.boulevardGroup = new THREE.Group();
+    this.boulevardGroup.name = 'zone:BLUEPRINT_BOULEVARD';
+
+    const showroomGeo = this.trackGeometry(new THREE.BoxGeometry(3.1, 2.2, 3.1));
+    this.boulevardShowroomsMesh = new THREE.InstancedMesh(
+      showroomGeo,
+      this.boulevardShowroomMaterial,
+      MAX_BOULEVARD_SHOWROOM_CAPACITY,
+    );
+    this.boulevardShowroomsMesh.name = 'BoulevardShowroomsInstanced';
+    this.boulevardShowroomsMesh.count = 0;
+    this.boulevardShowroomsMesh.visible = false;
+
+    const beaconGeo = this.trackGeometry(new THREE.CylinderGeometry(0.42, 0.58, 1, 10));
+    this.boulevardShowroomBeaconsMesh = new THREE.InstancedMesh(
+      beaconGeo,
+      this.boulevardBeaconMaterial,
+      MAX_BOULEVARD_SHOWROOM_CAPACITY,
+    );
+    this.boulevardShowroomBeaconsMesh.name = 'BoulevardShowroomBeaconsInstanced';
+    this.boulevardShowroomBeaconsMesh.count = 0;
+    this.boulevardShowroomBeaconsMesh.visible = false;
+
+    this.boulevardGroup.add(this.boulevardShowroomsMesh, this.boulevardShowroomBeaconsMesh);
+
     this.populateStaticArchitecture();
     this.setWeather(this.weather);
     this.setCameraMode(this.cameraMode);
@@ -739,6 +800,7 @@ export class CivicWorldController {
       this.chunkPlatesMesh,
       this.decorativeBuildingsMesh,
       this.amenityPavilionsMesh,
+      this.boulevardGroup,
       this.citizenLodMesh,
     );
 
@@ -929,6 +991,8 @@ export class CivicWorldController {
     setMaterialOpacity(this.decorativeBuildingMaterial, config.decorativeOpacity);
     setMaterialOpacity(this.chunkPlateMaterial, config.chunkOpacity);
     setMaterialOpacity(this.amenityMaterial, config.amenityOpacity);
+    setMaterialOpacity(this.boulevardShowroomMaterial, config.amenityOpacity);
+    setMaterialOpacity(this.boulevardBeaconMaterial, config.amenityOpacity);
     setMaterialOpacity(this.utilityConduitMaterial, config.utilityOpacity);
     setMaterialOpacity(this.metroRailMaterial, config.metroOpacity);
     setMaterialOpacity(this.metroTramMaterial, config.metroOpacity);
@@ -969,6 +1033,63 @@ export class CivicWorldController {
     if (this.utilityConduitsMesh.instanceColor) {
       this.utilityConduitsMesh.instanceColor.needsUpdate = true;
     }
+  }
+
+  /**
+   * Synchronizes published Blueprint Boulevard Showroom kiosks onto the `BLUEPRINT_BOULEVARD`
+   * district using batched `InstancedMesh` geometry tinted by domain (emerald/cyan/violet)
+   * with beacon heights scaled by `footTrafficScore` (`< 150` draw-call budget).
+   */
+  syncBoulevardShowrooms(showrooms: ReadonlyArray<BoulevardShowroomSpec>): void {
+    this.boulevardShowrooms.length = 0;
+    const count = Math.min(showrooms.length, MAX_BOULEVARD_SHOWROOM_CAPACITY);
+
+    for (let i = 0; i < count; i++) {
+      const showroom = showrooms[i];
+      const band = Math.floor(i / 4);
+      const col = i % 4;
+      const sideZ = band % 2 === 0 ? 22 : -22;
+      const laneOffset = Math.floor(band / 2) * 3.4 * (band % 2 === 0 ? 1 : -1);
+      const x = -6 + col * 4;
+      const z = sideZ + laneOffset;
+      const worldPos = new THREE.Vector3(x, 0, z);
+      this.boulevardShowrooms.push({ ...showroom, worldPos });
+
+      const colorHex = BOULEVARD_DOMAIN_COLOR_HEX[showroom.domain] ?? '#38bdf8';
+      this.scratchColor.set(colorHex);
+
+      // Kiosk pavilion base
+      this.scratchPos.set(x, 1.1, z);
+      this.scratchQuat.identity();
+      this.scratchScale.set(1, 1, 1);
+      this.scratchMatrix.compose(this.scratchPos, this.scratchQuat, this.scratchScale);
+      this.boulevardShowroomsMesh.setMatrixAt(i, this.scratchMatrix);
+      this.boulevardShowroomsMesh.setColorAt(i, this.scratchColor);
+
+      // Foot-traffic beacon column
+      const beaconHeight = 1.4 + Math.min(8, Math.max(0.25, showroom.footTrafficScore / 15));
+      this.scratchPos.set(x, 2.2 + beaconHeight * 0.5, z);
+      this.scratchScale.set(1, beaconHeight, 1);
+      this.scratchMatrix.compose(this.scratchPos, this.scratchQuat, this.scratchScale);
+      this.boulevardShowroomBeaconsMesh.setMatrixAt(i, this.scratchMatrix);
+      this.boulevardShowroomBeaconsMesh.setColorAt(i, this.scratchColor);
+    }
+
+    this.boulevardShowroomsMesh.count = count;
+    this.boulevardShowroomsMesh.visible = count > 0;
+    this.boulevardShowroomsMesh.instanceMatrix.needsUpdate = true;
+    if (this.boulevardShowroomsMesh.instanceColor) {
+      this.boulevardShowroomsMesh.instanceColor.needsUpdate = true;
+    }
+    refreshInstancedBounds(this.boulevardShowroomsMesh);
+
+    this.boulevardShowroomBeaconsMesh.count = count;
+    this.boulevardShowroomBeaconsMesh.visible = count > 0;
+    this.boulevardShowroomBeaconsMesh.instanceMatrix.needsUpdate = true;
+    if (this.boulevardShowroomBeaconsMesh.instanceColor) {
+      this.boulevardShowroomBeaconsMesh.instanceColor.needsUpdate = true;
+    }
+    refreshInstancedBounds(this.boulevardShowroomBeaconsMesh);
   }
 
   /** Synchronizes deliverables and bottleneck alerts into `L+1` pneumatic capsules. */
@@ -1193,6 +1314,7 @@ export class CivicWorldController {
         if (existing.group) {
           existing.group.position.set(citizen.x, citizen.y, citizen.z);
           existing.group.rotation.y = citizen.rotY;
+          setCitizenCollarAlert(existing.group, citizen.collarIndicator ?? 'NONE');
         }
       } else {
         this.citizens.set(citizen.occupantId, {
@@ -1205,6 +1327,22 @@ export class CivicWorldController {
     }
 
     this.updateCitizenLod();
+  }
+
+  /** Updates a citizen's 3D hover-collar beacon indicator (`NONE`, `AMBER_QUESTION_403`, or `VISA_TEAL_GEM`). */
+  setCitizenCollarIndicator(occupantId: string, indicator: CollarIndicator): boolean {
+    const entry = this.citizens.get(occupantId);
+    if (!entry) {
+      return false;
+    }
+    entry.citizen = {
+      ...entry.citizen,
+      collarIndicator: indicator,
+    };
+    if (entry.group) {
+      setCitizenCollarAlert(entry.group, indicator);
+    }
+    return true;
   }
 
   private ensureCitizenGroup(entry: SyncedCitizenEntry): THREE.Group {
@@ -1221,6 +1359,7 @@ export class CivicWorldController {
     };
     group.position.set(entry.citizen.x, entry.citizen.y, entry.citizen.z);
     group.rotation.y = entry.citizen.rotY;
+    setCitizenCollarAlert(group, entry.citizen.collarIndicator ?? 'NONE');
     this.getStratumGroup(entry.stratum).add(group);
     entry.group = group;
     return group;
@@ -1355,6 +1494,16 @@ export class CivicWorldController {
       return true;
     }
 
+    const showroom = this.boulevardShowrooms.find(
+      (s) => s.slug === target || s.parcelCode === target,
+    );
+    if (showroom) {
+      this.focusPoint.set(showroom.worldPos.x, 0, showroom.worldPos.z);
+      this.syncActiveCameraTransform();
+      this.updateCitizenLod();
+      return true;
+    }
+
     const chunk = this.chunks.find(
       (c) => `zone:${c.chunkX}:${c.chunkZ}` === target || c.zone === target,
     );
@@ -1401,6 +1550,17 @@ export class CivicWorldController {
         subtitle: amenity.kind,
         stratum: 'L0',
         coords: { x: amenity.x, y: 0, z: amenity.z },
+      });
+    }
+
+    for (const showroom of this.boulevardShowrooms) {
+      targets.push({
+        id: showroom.slug,
+        kind: 'AMENITY',
+        label: `${showroom.title} (${showroom.parcelCode})`,
+        subtitle: showroom.domain,
+        stratum: 'L0',
+        coords: { x: showroom.worldPos.x, y: 0, z: showroom.worldPos.z },
       });
     }
 
@@ -1505,6 +1665,7 @@ export class CivicWorldController {
       strataNames: [...VERTICAL_STRATA],
       citizenCount: this.citizens.size,
       deliverableCount: this.deliverables.size,
+      boulevardShowroomCount: this.boulevardShowrooms.length,
       highlightedBottleneckCodes: [...this.highlightedBottleneckCodes],
       decorativeOpacity: this.decorativeBuildingMaterial.opacity,
       estimatedDrawCalls,
@@ -1524,6 +1685,7 @@ export class CivicWorldController {
       this.disposeCitizenGroup(entry);
     }
     this.citizens.clear();
+    this.boulevardShowrooms.length = 0;
 
     for (const geo of this.ownedGeometries) {
       geo.dispose();

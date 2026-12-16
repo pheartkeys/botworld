@@ -707,6 +707,21 @@ function DeliverablePassportCardView({
   );
 }
 
+function formatRecommendationLabel(
+  rec?: FlowBlueprintExperimentCardProps['recommendation'],
+): string | null {
+  switch (rec) {
+    case 'WINNER_READY':
+      return 'Winner Ready';
+    case 'COLLECTING_SAMPLE':
+      return 'Collecting Sample';
+    case 'INCONCLUSIVE':
+      return 'Inconclusive Sample';
+    default:
+      return null;
+  }
+}
+
 function FlowBlueprintExperimentCardView({
   surfaceId,
   props,
@@ -716,12 +731,43 @@ function FlowBlueprintExperimentCardView({
   props: FlowBlueprintExperimentCardProps;
   onAction: (action: A2uiSurfaceActionEvent) => void;
 }): React.JSX.Element {
+  const recLabel = formatRecommendationLabel(props.recommendation);
+  const variantASample = props.variants?.[0]?.sampleSize;
+  const winnerIdx =
+    props.variants && props.winningVariantId !== undefined
+      ? props.variants.findIndex((v) => v.variantId === props.winningVariantId)
+      : -1;
+  const variantBSample =
+    props.variants && props.variants.length > 0
+      ? (winnerIdx > 1
+          ? props.variants[winnerIdx]?.sampleSize
+          : props.variants[1]?.sampleSize)
+      : undefined;
+
   return (
     <article data-testid={`experiment-card-${surfaceId}`} style={CARD_SHELL_STYLE}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           <Pill label={props.domain} tone="info" />
           <Pill label={props.blueprintId} tone="neutral" />
+          {recLabel ? (
+            <Pill
+              label={recLabel}
+              tone={
+                props.recommendation === 'WINNER_READY'
+                  ? 'success'
+                  : props.recommendation === 'COLLECTING_SAMPLE'
+                    ? 'info'
+                    : 'warning'
+              }
+            />
+          ) : null}
+          {props.confidence01 !== undefined ? (
+            <Pill
+              label={`${Math.round(props.confidence01 * 100)}% Confidence`}
+              tone={props.confidence01 >= 0.9 ? 'success' : 'neutral'}
+            />
+          ) : null}
         </div>
         {props.winnerVariant ? (
           <Pill
@@ -755,9 +801,16 @@ function FlowBlueprintExperimentCardView({
                 : 'rgba(30, 41, 59, 0.5)',
           }}
         >
-          <div style={SECTION_LABEL_STYLE}>Variant A</div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+            <span style={SECTION_LABEL_STYLE}>Variant A</span>
+            {variantASample !== undefined ? (
+              <span style={{ fontSize: 10, color: '#94a3b8', fontFamily: 'ui-monospace, monospace' }}>
+                {variantASample} runs
+              </span>
+            ) : null}
+          </div>
           <div style={{ fontSize: 12, color: '#cbd5e1', marginTop: 2 }}>{props.variantALabel}</div>
-          <div style={{ fontSize: 18, fontWeight: 700, marginTop: 4 }}>{String(props.variantAValue)}</div>
+          <div style={{ fontSize: 16, fontWeight: 700, marginTop: 4 }}>{String(props.variantAValue)}</div>
         </div>
 
         <div
@@ -774,9 +827,16 @@ function FlowBlueprintExperimentCardView({
                 : 'rgba(30, 41, 59, 0.5)',
           }}
         >
-          <div style={SECTION_LABEL_STYLE}>Variant B</div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+            <span style={SECTION_LABEL_STYLE}>Variant B</span>
+            {variantBSample !== undefined ? (
+              <span style={{ fontSize: 10, color: '#94a3b8', fontFamily: 'ui-monospace, monospace' }}>
+                {variantBSample} runs
+              </span>
+            ) : null}
+          </div>
           <div style={{ fontSize: 12, color: '#cbd5e1', marginTop: 2 }}>{props.variantBLabel}</div>
-          <div style={{ fontSize: 18, fontWeight: 700, marginTop: 4 }}>{String(props.variantBValue)}</div>
+          <div style={{ fontSize: 16, fontWeight: 700, marginTop: 4 }}>{String(props.variantBValue)}</div>
         </div>
       </div>
 
@@ -796,6 +856,12 @@ function ApprovalGateCardView({
 }): React.JSX.Element {
   const riskTone: BadgeProps['tone'] =
     props.riskLevel === 'HIGH' ? 'danger' : props.riskLevel === 'MEDIUM' ? 'warning' : 'info';
+  const statusTone: BadgeProps['tone'] =
+    props.status === 'APPROVED' || props.status === 'CONSUMED'
+      ? 'success'
+      : props.status === 'REJECTED' || props.status === 'EXPIRED'
+        ? 'danger'
+        : 'warning';
 
   return (
     <article
@@ -805,8 +871,12 @@ function ApprovalGateCardView({
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           <Pill label="403 Approval Gate" tone="warning" />
+          {props.status ? <Pill label={props.status} tone={statusTone} /> : null}
           {props.riskLevel ? <Pill label={`Risk: ${props.riskLevel}`} tone={riskTone} /> : null}
           {props.deliverableCode ? <Pill label={props.deliverableCode} tone="info" /> : null}
+          {props.spendCredits !== undefined ? (
+            <Pill label={`${props.spendCredits.toLocaleString('en-US')} Credits`} tone="neutral" />
+          ) : null}
         </div>
         <span style={{ fontSize: 11, color: '#94a3b8', fontFamily: 'ui-monospace, monospace' }}>
           {props.approvalId}
@@ -818,6 +888,7 @@ function ApprovalGateCardView({
       <div style={{ fontSize: 11, color: '#94a3b8' }}>
         Requested by <strong style={{ color: '#e2e8f0' }}>{props.requestedByOccupantId}</strong> •{' '}
         {props.workspaceId}
+        {props.actionKey ? ` • Action: ${props.actionKey}` : ''}
       </div>
 
       <ActionBar actions={props.actions} surfaceId={surfaceId} onAction={onAction} />
@@ -958,6 +1029,15 @@ function JointVentureVisaCardView({
           <span style={SECTION_LABEL_STYLE}>Shared Deliverables:</span>
           {props.sharedDeliverableCodes.map((code) => (
             <Pill key={code} label={code} tone="info" />
+          ))}
+        </div>
+      ) : null}
+
+      {props.allowedActions && props.allowedActions.length > 0 ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span style={SECTION_LABEL_STYLE}>Visa Scope:</span>
+          {props.allowedActions.map((act) => (
+            <Pill key={act} label={act} tone="neutral" />
           ))}
         </div>
       ) : null}
