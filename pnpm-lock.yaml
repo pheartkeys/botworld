@@ -60,9 +60,15 @@ importers:
 
   apps/world-server:
     dependencies:
+      '@botworld/a2ui':
+        specifier: workspace:*
+        version: link:../../packages/a2ui
       '@botworld/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@botworld/mcp-crosswalk':
+        specifier: workspace:*
+        version: link:../../packages/mcp-crosswalk
       '@botworld/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -120,6 +126,28 @@ importers:
       '@types/pg':
         specifier: ^8.11.11
         version: 8.23.1
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/node@22.20.8)(jsdom@26.1.0)
+
+  packages/mcp-crosswalk:
+    dependencies:
+      '@botworld/a2ui':
+        specifier: workspace:*
+        version: link:../a2ui
+      '@botworld/shared':
+        specifier: workspace:*
+        version: link:../shared
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
       typescript:
         specifier: ^5.8.0
         version: 5.9.3
