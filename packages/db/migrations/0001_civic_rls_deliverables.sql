@@ -209,6 +209,44 @@ CREATE TRIGGER trg_enforce_collaboration_treaty_transition
   FOR EACH ROW
   EXECUTE FUNCTION enforce_collaboration_treaty_transition();
 
+CREATE OR REPLACE FUNCTION enforce_deliverable_immutability()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  caller_ws TEXT := COALESCE(current_setting('app.current_workspace_id', true), '');
+BEGIN
+  IF NEW.id <> OLD.id THEN
+    RAISE EXCEPTION 'deliverables id is immutable';
+  END IF;
+
+  IF NEW.workspace_id <> OLD.workspace_id THEN
+    RAISE EXCEPTION 'deliverables workspace_id ownership is immutable';
+  END IF;
+
+  IF NEW.code <> OLD.code THEN
+    RAISE EXCEPTION 'deliverables code is immutable';
+  END IF;
+
+  IF NEW.created_at_ms <> OLD.created_at_ms THEN
+    RAISE EXCEPTION 'deliverables created_at_ms is immutable';
+  END IF;
+
+  IF caller_ws <> OLD.workspace_id::text AND NEW.title <> OLD.title THEN
+    RAISE EXCEPTION 'Only deliverable owner workspace (%) may modify deliverable title', OLD.workspace_id;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_deliverable_immutability ON deliverables;
+CREATE TRIGGER trg_enforce_deliverable_immutability
+  BEFORE UPDATE ON deliverables
+  FOR EACH ROW
+  EXECUTE FUNCTION enforce_deliverable_immutability();
+
 -- Grant table privileges to non-BYPASSRLS runtime role
 GRANT USAGE ON SCHEMA public TO botworld_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO botworld_app;
@@ -364,14 +402,50 @@ CREATE POLICY deliverables_insert_owner ON deliverables
   );
 
 DROP POLICY IF EXISTS deliverables_update_owner ON deliverables;
-CREATE POLICY deliverables_update_owner ON deliverables
+DROP POLICY IF EXISTS deliverables_update_owner_or_treaty ON deliverables;
+CREATE POLICY deliverables_update_owner_or_treaty ON deliverables
   FOR UPDATE
   TO botworld_app
   USING (
     workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+    OR EXISTS (
+      SELECT 1
+      FROM treaty_shared_deliverables tsd
+      JOIN collaboration_treaties ct ON ct.id = tsd.treaty_id
+      WHERE tsd.deliverable_id = deliverables.id
+        AND tsd.shared_by_workspace_id = deliverables.workspace_id
+        AND ct.status = 'ACTIVE'
+        AND (
+          ct.host_workspace_id = deliverables.workspace_id
+          OR ct.partner_workspace_id = deliverables.workspace_id
+        )
+        AND (
+          ct.host_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+          OR ct.partner_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+        )
+    )
   )
   WITH CHECK (
-    workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+    workspace_id = deliverable_owner_workspace_id(deliverables.id)
+    AND (
+      workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+      OR EXISTS (
+        SELECT 1
+        FROM treaty_shared_deliverables tsd
+        JOIN collaboration_treaties ct ON ct.id = tsd.treaty_id
+        WHERE tsd.deliverable_id = deliverables.id
+          AND tsd.shared_by_workspace_id = deliverables.workspace_id
+          AND ct.status = 'ACTIVE'
+          AND (
+            ct.host_workspace_id = deliverables.workspace_id
+            OR ct.partner_workspace_id = deliverables.workspace_id
+          )
+          AND (
+            ct.host_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+            OR ct.partner_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+          )
+      )
+    )
   );
 
 DROP POLICY IF EXISTS deliverables_delete_owner ON deliverables;
@@ -416,10 +490,16 @@ CREATE POLICY custody_events_insert_owner ON deliverable_custody_events
   FOR INSERT
   TO botworld_app
   WITH CHECK (
-    workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
-    AND (
-      deliverable_owner_workspace_id(deliverable_custody_events.deliverable_id) = deliverable_custody_events.workspace_id
-      OR EXISTS (
+    (
+      workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+      AND deliverable_owner_workspace_id(deliverable_custody_events.deliverable_id) = deliverable_custody_events.workspace_id
+    )
+    OR (
+      (
+        workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+        OR deliverable_owner_workspace_id(deliverable_custody_events.deliverable_id)::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+      )
+      AND EXISTS (
         SELECT 1
         FROM treaty_shared_deliverables tsd
         JOIN collaboration_treaties ct ON ct.id = tsd.treaty_id

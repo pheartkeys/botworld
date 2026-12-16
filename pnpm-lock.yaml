@@ -60,6 +60,9 @@ importers:
 
   apps/world-server:
     dependencies:
+      '@botworld/db':
+        specifier: workspace:*
+        version: link:../../packages/db
       '@botworld/shared':
         specifier: workspace:*
         version: link:../../packages/shared
