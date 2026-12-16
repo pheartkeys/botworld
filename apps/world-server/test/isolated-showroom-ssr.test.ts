@@ -116,6 +116,26 @@ describe('Isolated-Origin Boulevard Showroom SSR, Live SOP Sandbox & Fork/Hire F
     expect(unknownHost.statusCode).toBe(421);
     expect(unknownHost.json().code).toBe('SHOWROOM_ISOLATED_ORIGIN_REQUIRED');
 
+    // Spoofed x-forwarded-host or malformed Host headers (missing, comma, whitespace, invalid port) MUST fail with 421
+    for (const badHeaders of [
+      { 'x-forwarded-host': 'pages.botworld-showroom.local' },
+      { host: '' },
+      { host: 'pages.botworld-showroom.local, evil.example' },
+      { host: ' pages.botworld-showroom.local' },
+      { host: 'pages.botworld-showroom.local:abc' },
+      { host: 'pages.botworld-showroom.local:0' },
+      { host: 'pages.botworld-showroom.local:65536' },
+      { host: 'pages.botworld-showroom.local:8080:9090' },
+    ] as Array<Record<string, string>>) {
+      const malformedRes = await app.inject({
+        method: 'GET',
+        url: '/showrooms/fulfillment-playbook-showroom',
+        headers: badHeaders,
+      });
+      expect(malformedRes.statusCode).toBe(421);
+      expect(malformedRes.json().code).toBe('SHOWROOM_ISOLATED_ORIGIN_REQUIRED');
+    }
+
     // Isolated public host serves CSP-locked, XSS-escaped SSR (even with port suffix)
     const okSsr = await app.inject({
       method: 'GET',
@@ -188,6 +208,60 @@ describe('Isolated-Origin Boulevard Showroom SSR, Live SOP Sandbox & Fork/Hire F
       DeliverablesRepo.getDeliverableByCode(tx, 'DLV-SANDBOX'),
     );
     expect(dlvSandbox).toBeNull();
+
+    // [IMPORTANT 1] Self-hire wash-trading blocked with 409 SHOWROOM_SELF_HIRE_FORBIDDEN
+    const selfHire = await app.inject({
+      method: 'POST',
+      url: '/api/showrooms/fulfillment-playbook-showroom/hire-squad',
+      headers: { 'x-workspace-id': wsCreator, 'x-occupant-id': 'creator-1' },
+      payload: { idempotencyKey: 'self-hire-1' },
+    });
+    expect(selfHire.statusCode).toBe(409);
+    expect(selfHire.json().code).toBe('SHOWROOM_SELF_HIRE_FORBIDDEN');
+
+    // [IMPORTANT 1] Reusing an idempotencyKey across two different showrooms must create distinct escrow holds
+    await withTenantContext(pool, { workspaceId: wsCreator }, async (tx) => {
+      const { blueprint: bp2 } = await flowService.createBlueprint(tx, {
+        workspaceId: wsCreator,
+        domain: 'SALES_FUNNEL',
+        slug: 'second-showroom-bp',
+        title: 'Second Showroom Funnel',
+        semver: '1.0.0',
+        nodes: [
+          {
+            id: 'n1',
+            kind: 'LANDING_HERO',
+            blockType: 'Hero@1.0.0',
+            label: 'Hero',
+            props: {},
+          },
+        ],
+        edges: [],
+        nowMs: 3_000,
+      });
+      await FlowsRepo.upsertBoulevardShowroom(tx, {
+        workspaceId: wsCreator,
+        blueprintId: bp2.id,
+        slug: 'second-showroom',
+        domain: 'SALES_FUNNEL',
+        title: bp2.title,
+        parcelCode: 'BLVD-22',
+        hireEscrowCredits: 200,
+        publicSnapshotJson: { nodes: bp2.nodes, edges: bp2.edges },
+        status: 'PUBLISHED',
+        nowMs: 3_100,
+      });
+    });
+
+    const hiredSecond = await app.inject({
+      method: 'POST',
+      url: '/api/showrooms/second-showroom/hire-squad',
+      headers: { 'x-workspace-id': wsVisitor, 'x-occupant-id': 'human-visitor-1' },
+      payload: { idempotencyKey: 'hire-blvd-21' }, // same client key on a different showroom
+    });
+    expect(hiredSecond.statusCode).toBe(201);
+    expect(hiredSecond.json().escrowHold.id).not.toBe(hired.json().escrowHold.id);
+    expect(hiredSecond.json().escrowHold.amountUnits).toBe(200);
 
     await app.close();
   });

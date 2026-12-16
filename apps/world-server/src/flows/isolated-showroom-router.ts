@@ -89,20 +89,58 @@ const HireSquadBodySchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
 });
 
-function extractNormalizedHostname(rawHost: string | undefined): string {
-  if (!rawHost) {
-    return '';
+function parseStrictRequestHostHeader(
+  rawHostHeader: string | string[] | undefined,
+): string | null {
+  if (typeof rawHostHeader !== 'string' || rawHostHeader.length === 0) {
+    return null;
   }
-  const trimmed = rawHost.trim().toLowerCase();
-  if (!trimmed) {
-    return '';
+  if (rawHostHeader.includes(',') || /\s/.test(rawHostHeader)) {
+    return null;
   }
-  if (trimmed.startsWith('[')) {
-    const closeIdx = trimmed.indexOf(']');
-    return closeIdx > 0 ? trimmed.slice(0, closeIdx + 1) : trimmed;
+
+  let hostname: string;
+  let portSuffix = '';
+
+  if (rawHostHeader.startsWith('[')) {
+    const closeIdx = rawHostHeader.indexOf(']');
+    if (closeIdx <= 1) {
+      return null;
+    }
+    hostname = rawHostHeader.slice(0, closeIdx + 1).toLowerCase();
+    portSuffix = rawHostHeader.slice(closeIdx + 1);
+  } else {
+    const firstColon = rawHostHeader.indexOf(':');
+    if (firstColon === -1) {
+      hostname = rawHostHeader.toLowerCase();
+    } else if (firstColon === 0) {
+      return null;
+    } else {
+      hostname = rawHostHeader.slice(0, firstColon).toLowerCase();
+      portSuffix = rawHostHeader.slice(firstColon);
+    }
   }
-  const colonIdx = trimmed.indexOf(':');
-  return colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
+
+  if (hostname.length === 0) {
+    return null;
+  }
+
+  if (portSuffix.length > 0) {
+    if (!/^:\d{1,5}$/.test(portSuffix)) {
+      return null;
+    }
+    const port = Number.parseInt(portSuffix.slice(1), 10);
+    if (port < 1 || port > 65_535) {
+      return null;
+    }
+  }
+
+  return hostname;
+}
+
+function extractNormalizedConfigHost(rawHost: string): string {
+  const parsed = parseStrictRequestHostHeader(rawHost.trim());
+  return parsed ?? rawHost.trim().toLowerCase();
 }
 
 function escapeHtml(text: string): string {
@@ -416,8 +454,8 @@ export async function registerIsolatedShowroomRoutes(
 
   const ensureDbMigrated = deps.ensureDbMigrated ?? (async () => {});
   const nowMs = deps.nowMs ?? deps.authConfig?.nowMs ?? Date.now;
-  const normalizedPublicHost = extractNormalizedHostname(deps.showroomPublicHost);
-  const normalizedControlHost = extractNormalizedHostname(deps.controlPlaneHost);
+  const normalizedPublicHost = extractNormalizedConfigHost(deps.showroomPublicHost);
+  const normalizedControlHost = extractNormalizedConfigHost(deps.controlPlaneHost);
 
   // =========================================================================
   // 1. Isolated-Origin Public Showroom SSR (GET /showrooms/:slug)
@@ -425,17 +463,8 @@ export async function registerIsolatedShowroomRoutes(
   app.get<{ Params: { slug: string } }>(
     '/showrooms/:slug',
     async (request, reply) => {
-      const rawHostHeader = request.headers.host;
-      if (Array.isArray(rawHostHeader)) {
-        return reply.code(421).send({
-          code: 'SHOWROOM_ISOLATED_ORIGIN_REQUIRED',
-          message: `Showroom SSR is restricted to isolated origin "${normalizedPublicHost}".`,
-          expectedHost: normalizedPublicHost,
-        });
-      }
-      const requestHost = extractNormalizedHostname(
-        readSingleHeader(rawHostHeader) ?? request.hostname,
-      );
+      // Read request.headers.host strictly (never fallback to request.hostname or x-forwarded-host)
+      const requestHost = parseStrictRequestHostHeader(request.headers.host);
 
       if (
         !requestHost ||
@@ -745,6 +774,14 @@ export async function registerIsolatedShowroomRoutes(
         });
       }
 
+      if (actor.workspaceId === showroom.workspaceId) {
+        return reply.code(409).send({
+          code: 'SHOWROOM_SELF_HIRE_FORBIDDEN',
+          message:
+            'Workspaces cannot hire their own Blueprint Boulevard Showroom squad via escrow.',
+        });
+      }
+
       if (showroom.hireEscrowCredits <= 0) {
         return reply.code(400).send({
           code: 'SHOWROOM_HIRE_NOT_ENABLED',
@@ -752,10 +789,11 @@ export async function registerIsolatedShowroomRoutes(
         });
       }
 
+      const namespacedIdempotencyKey = `showroom-hire:${showroom.id}:${parsed.data.idempotencyKey}`;
       const derivedCode =
         parsed.data.deliverableCode ??
         `DLV-HIRE-${createHash('sha256')
-          .update(`${actor.workspaceId}:${showroom.slug}:${parsed.data.idempotencyKey}`)
+          .update(`${actor.workspaceId}:${showroom.id}:${parsed.data.idempotencyKey}`)
           .digest('hex')
           .slice(0, 8)
           .toUpperCase()}`;
@@ -773,7 +811,7 @@ export async function registerIsolatedShowroomRoutes(
               amountUnits: showroom.hireEscrowCredits,
               deliverableCode: derivedCode,
               blueprintId: showroom.blueprintId,
-              idempotencyKey: parsed.data.idempotencyKey,
+              idempotencyKey: namespacedIdempotencyKey,
               nowMs: ts,
             });
 

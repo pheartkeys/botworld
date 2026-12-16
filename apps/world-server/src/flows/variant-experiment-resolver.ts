@@ -12,7 +12,10 @@ import type {
   FunnelVariantMetrics,
   ProcessVariantMetrics,
 } from '@botworld/shared';
-import type { GatekeeperService } from '../gatekeeper/gatekeeper-service.js';
+import {
+  ApprovalRequired403Error,
+  type GatekeeperService,
+} from '../gatekeeper/gatekeeper-service.js';
 import { FlowBlueprintServiceError } from './flow-blueprint-service.js';
 
 export type { ExperimentEvaluationReport } from '@botworld/a2ui';
@@ -721,14 +724,43 @@ export class VariantExperimentResolver {
         400,
       );
     }
-    return withTenantContext(
+    let pending403: unknown;
+    const outcome = await withTenantContext(
       this.dbPool,
       {
         workspaceId: input.workspaceId,
         occupantId: input.actorOccupantId,
       },
-      (tx) => this.declareWinnerWithClient(tx, input),
+      async (tx) => {
+        try {
+          return await this.declareWinnerWithClient(tx, input);
+        } catch (err) {
+          if (
+            err instanceof ApprovalRequired403Error ||
+            (err !== null &&
+              typeof err === 'object' &&
+              'statusCode' in err &&
+              (err as { statusCode?: unknown }).statusCode === 403)
+          ) {
+            // Preserve the PENDING approval_requests row before rethrowing 403
+            pending403 = err;
+            return null;
+          }
+          throw err;
+        }
+      },
     );
+    if (pending403 !== undefined) {
+      throw pending403;
+    }
+    if (!outcome) {
+      throw new FlowBlueprintServiceError(
+        'Unexpected empty declareWinner outcome',
+        'FLOW_EXPERIMENT_ERROR',
+        500,
+      );
+    }
+    return outcome;
   }
 
   private async declareWinnerWithClient(

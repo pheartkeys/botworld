@@ -1,5 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createDbPool, FlowsRepo, runMigrations, withTenantContext } from '@botworld/db';
+import {
+  createDbPool,
+  FlowsRepo,
+  GatekeeperRepo,
+  runMigrations,
+  withTenantContext,
+} from '@botworld/db';
 import { buildFlowExperimentSurface } from '@botworld/a2ui';
 import { UtilityGridService } from '../src/civic/utility-grid.js';
 import { DeliverableLifecycleService } from '../src/deliverables/lifecycle-service.js';
@@ -389,5 +395,83 @@ describe('Symmetrical VariantExperimentResolver (Funnel CVR/AOV + Operational SO
       expect(aovReport.recommendation).toBe('WINNER_READY');
       expect(aovReport.winningVariantId).toBe(aovVarB.id);
     });
+  });
+
+  it('commits_PENDING_approval_requests_row_when_declareWinner_via_dbPool_throws_403_on_promoteIfReady', async () => {
+    const bpId = await withTenantContext(pool, { workspaceId: wsId }, async (tx) => {
+      const { blueprint, controlVariant } = await flowService.createBlueprint(tx, {
+        workspaceId: wsId,
+        domain: 'SALES_FUNNEL',
+        slug: 'declare-winner-403-commit',
+        title: 'Declare Winner 403 Commit Test',
+        semver: '1.0.0',
+        nodes: [
+          {
+            id: 'h1',
+            kind: 'LANDING_HERO',
+            blockType: 'Hero@1.0.0',
+            label: 'Hero',
+            props: {},
+          },
+        ],
+        edges: [],
+        nowMs: 10_000,
+      });
+      const varB = await flowService.createExperimentVariant(tx, {
+        blueprintId: blueprint.id,
+        name: 'Winner Variant B',
+        nodesOverride: blueprint.nodes,
+        edgesOverride: [],
+        trafficWeightBps: 5000,
+        nowMs: 10_100,
+      });
+
+      for (let i = 0; i < 35; i++) {
+        await resolver.recordOutcome(tx, {
+          workspaceId: wsId,
+          blueprintId: blueprint.id,
+          variantId: controlVariant.id,
+          subjectKey: `dw-a-${i}`,
+          converted: i % 10 === 0,
+          revenueCents: i % 10 === 0 ? 5000 : 0,
+          nowMs: 10_200 + i,
+        });
+        await resolver.recordOutcome(tx, {
+          workspaceId: wsId,
+          blueprintId: blueprint.id,
+          variantId: varB.id,
+          subjectKey: `dw-b-${i}`,
+          converted: i % 2 === 0,
+          revenueCents: i % 2 === 0 ? 5000 : 0,
+          nowMs: 10_300 + i,
+        });
+      }
+      return blueprint.id;
+    });
+
+    // Call declareWinner WITHOUT external tx (using dbPool) and promoteIfReady: true -> must throw 403 AND persist PENDING approval_request
+    let caughtErr: ApprovalRequired403Error | undefined;
+    try {
+      await resolver.declareWinner({
+        blueprintId: bpId,
+        workspaceId: wsId,
+        actorOccupantId: botId,
+        minSampleSizePerVariant: 30,
+        promoteIfReady: true,
+        nowMs: 11_000,
+      });
+    } catch (err) {
+      caughtErr = err as ApprovalRequired403Error;
+    }
+    expect(caughtErr).toBeInstanceOf(ApprovalRequired403Error);
+
+    const persistedApproval = await withTenantContext(
+      pool,
+      { workspaceId: wsId },
+      (tx) => GatekeeperRepo.getApprovalRequest(tx, caughtErr!.approvalRequestId),
+    );
+    expect(persistedApproval).not.toBeNull();
+    expect(persistedApproval?.status).toBe('PENDING');
+    expect(persistedApproval?.actionKey).toBe('Blueprint.PromoteVariant');
   });
 });

@@ -3,6 +3,7 @@ import Fastify from 'fastify';
 import {
   CheckoutRepo,
   createDbPool,
+  CrmRepo,
   DeliverablesRepo,
   FlowsRepo,
   runMigrations,
@@ -164,6 +165,61 @@ describe('Kanban CrmPipelineService & Idempotent Checkout-to-Deliverable Handoff
       const board = await crm.listKanbanBoard(tx);
       expect(board.NEW_LEAD).toEqual([]);
       expect(board.RETENTION_OR_LOST).toHaveLength(1);
+
+      // [POLISH] Existing CHECKOUT_STARTED opportunity without linkedDeliverableCode advances to FULFILLMENT_ACTIVE on paid handoff
+      const preOrder = await CheckoutRepo.insertCheckoutOrder(tx, {
+        workspaceId: wsId,
+        blueprintId: blueprint.id,
+        variantId: controlVariant.id,
+        offerId: offer.id,
+        customerEmail: 'early-lead@northstar.example',
+        totalCents: 150_000,
+        currency: 'USD',
+        status: 'PAID',
+        idempotencyKey: 'ord-pre-opp-1',
+        nowMs: 4_000,
+      });
+      const preContact = await CrmRepo.upsertContact(tx, {
+        workspaceId: wsId,
+        email: 'early-lead@northstar.example',
+        displayName: 'Early Lead',
+        nowMs: 4_050,
+      });
+      const preOpp = await CrmRepo.insertOpportunity(tx, {
+        workspaceId: wsId,
+        contactId: preContact.id,
+        title: 'Started Checkout Deal',
+        stage: 'CHECKOUT_STARTED',
+        valueCents: 150_000,
+        blueprintId: blueprint.id,
+        variantId: controlVariant.id,
+        sourceOrderId: preOrder.id,
+        nowMs: 4_100,
+      });
+      expect(preOpp.linkedDeliverableCode).toBeUndefined();
+
+      const preHandoff = await crm.completeCheckoutToFulfillmentHandoff(tx, {
+        workspaceId: wsId,
+        orderId: preOrder.id,
+        actorOccupantId: 'bot-closer-1',
+        nowMs: 4_200,
+      });
+      expect(preHandoff.alreadyHandedOff).toBe(false);
+      expect(preHandoff.opportunity.id).toBe(preOpp.id);
+      expect(preHandoff.opportunity.stage).toBe('FULFILLMENT_ACTIVE');
+      expect(preHandoff.opportunity.linkedDeliverableCode).toBe(
+        preHandoff.deliverable.code,
+      );
+      expect(preHandoff.opportunity.version).toBe(preOpp.version + 1);
+
+      const preRetry = await crm.completeCheckoutToFulfillmentHandoff(tx, {
+        workspaceId: wsId,
+        orderId: preOrder.id,
+        actorOccupantId: 'bot-closer-1',
+        nowMs: 4_300,
+      });
+      expect(preRetry.alreadyHandedOff).toBe(true);
+      expect(preRetry.opportunity.id).toBe(preOpp.id);
     });
   });
 

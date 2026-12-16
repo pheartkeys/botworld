@@ -324,14 +324,21 @@ export class CrmPipelineService {
       );
     }
 
-    // Lock the source order row so concurrent webhook retries serialize cleanly
-    await tx.query(
-      `SELECT id FROM checkout_orders WHERE id = $1::uuid FOR UPDATE`,
+    // Lock the source order row first, then read its authoritative status post-lock
+    const lockedOrderRes = await tx.query<{ id: string; status: string }>(
+      `SELECT id, status FROM checkout_orders WHERE id = $1::uuid FOR UPDATE`,
       [order.id],
     );
+    const lockedOrder = lockedOrderRes.rows[0];
+    if (!lockedOrder) {
+      throw new CrmNotFoundError(
+        `CheckoutOrder ${input.orderId} not found in workspace`,
+        'CHECKOUT_ORDER_NOT_FOUND',
+      );
+    }
 
-    if (order.status !== 'PAID') {
-      throw new CrmOrderNotPaidError(order.id, order.status);
+    if (lockedOrder.status !== 'PAID') {
+      throw new CrmOrderNotPaidError(order.id, lockedOrder.status);
     }
 
     const orderSubjectKey = `order:${order.id}`;
@@ -367,6 +374,28 @@ export class CrmPipelineService {
           linkedDeliverableCode: deliverable.code,
           nowMs,
         }));
+
+      if (!existingOpp.linkedDeliverableCode) {
+        const advancedOpp = await CrmRepo.updateOpportunityStageVersioned(tx, {
+          opportunityId: existingOpp.id,
+          toStage: 'FULFILLMENT_ACTIVE',
+          expectedVersion: existingOpp.version,
+          linkedDeliverableCode: deliverable.code,
+          nowMs,
+        });
+        if (!advancedOpp) {
+          throw new CrmConcurrencyConflictError(
+            existingOpp.id,
+            existingOpp.version,
+          );
+        }
+        return {
+          opportunity: advancedOpp,
+          deliverable,
+          flowRun,
+          alreadyHandedOff: false,
+        };
+      }
 
       return {
         opportunity: existingOpp,
