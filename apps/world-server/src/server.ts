@@ -21,11 +21,15 @@ import { UtilityGridService } from './civic/utility-grid.js';
 import { DeliverableLifecycleService } from './deliverables/lifecycle-service.js';
 import { PlazaShardRouter } from './presence/shard-router.js';
 import {
+  assertStrongSigningSecret,
+  issueAgentSessionToken,
   issueHumanSessionToken,
   registerApprovalRoutes,
   type ApprovalDecisionRecord,
   type AuthenticatedPrincipal,
+  type IssueAgentSessionTokenInput,
   type IssueHumanSessionTokenInput,
+  type RegisteredTestTokenPrincipal,
   type WorldAuthConfig,
   type WorldServerMode,
 } from './routes/approvals.js';
@@ -57,6 +61,11 @@ export interface WorldServerContext {
   readonly approvalDecisions: Map<string, ApprovalDecisionRecord>;
   readonly civicProposals: CivicProposalRecord[];
   issueHumanSessionToken(input: IssueHumanSessionTokenInput): string;
+  issueAgentSessionToken(input: IssueAgentSessionTokenInput): string;
+  registerTestToken(
+    token: string,
+    principal: RegisteredTestTokenPrincipal,
+  ): void;
   ensureDbMigrated(): Promise<void>;
 }
 
@@ -77,6 +86,7 @@ export interface WorldServerDeps {
   resolvePrincipal?: (
     token: string,
   ) => Promise<AuthenticatedPrincipal | null> | AuthenticatedPrincipal | null;
+  testTokens?: Record<string, RegisteredTestTokenPrincipal>;
   maxCitizensPerShard?: number;
   utilityGrid?: UtilityGridService;
   simulationEngine?: CivicSimulationEngine;
@@ -86,6 +96,17 @@ export interface WorldServerDeps {
   telemetryProvider?: () => TelemetrySignals;
 }
 
+function resolveServerSigningSecret(explicitSecret?: string): string {
+  if (explicitSecret !== undefined) {
+    return assertStrongSigningSecret(explicitSecret, 'approvalSigningSecret');
+  }
+  const envSecret = process.env.BOTWORLD_APPROVAL_SECRET;
+  if (envSecret !== undefined) {
+    return assertStrongSigningSecret(envSecret, 'BOTWORLD_APPROVAL_SECRET');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
 /**
  * Builds and wires the authoritative BotWorld Fastify instance:
  * - `UtilityGridService` & `CivicSimulationEngine`
@@ -93,17 +114,26 @@ export interface WorldServerDeps {
  * - `/ws/world` WebSocket shard presence
  * - `/mcp` Grand Central Streamable HTTP JSON-RPC 2.0 gateway + PII/secret scrubber
  * - `POST /api/approvals/:id/decide` strict `HUMAN_USER`-only `403` approval gate
- * - `GET /api/deliverables/:code/passport` tenant-scoped FORCE RLS A2UI v1.0 passport stream
+ * - `GET /api/deliverables/:code/passport` authenticated, tenant-scoped FORCE RLS A2UI v1.0 passport stream
  */
 export async function buildWorldServer(
   deps: WorldServerDeps = {},
 ): Promise<FastifyInstance> {
   const mode: WorldServerMode = deps.mode ?? 'live';
   const nowMs = deps.nowMs ?? Date.now;
-  const approvalSigningSecret =
-    deps.approvalSigningSecret ??
-    process.env.BOTWORLD_APPROVAL_SECRET ??
-    crypto.randomBytes(32).toString('hex');
+  const approvalSigningSecret = resolveServerSigningSecret(
+    deps.approvalSigningSecret,
+  );
+
+  const testTokens = new Map<string, RegisteredTestTokenPrincipal>();
+  if (deps.testTokens) {
+    if (mode !== 'memory-test') {
+      throw new Error('testTokens can only be registered in memory-test mode');
+    }
+    for (const [tok, principal] of Object.entries(deps.testTokens)) {
+      testTokens.set(tok, principal);
+    }
+  }
 
   const ownsDbPool = deps.dbPool === undefined;
   const dbPool =
@@ -247,6 +277,7 @@ export async function buildWorldServer(
     approvalSigningSecret,
     nowMs,
     resolvePrincipal: deps.resolvePrincipal,
+    testTokens,
   };
 
   const app = Fastify({
@@ -265,6 +296,22 @@ export async function buildWorldServer(
     civicProposals,
     issueHumanSessionToken(input: IssueHumanSessionTokenInput): string {
       return issueHumanSessionToken(input, approvalSigningSecret);
+    },
+    issueAgentSessionToken(input: IssueAgentSessionTokenInput): string {
+      return issueAgentSessionToken(input, approvalSigningSecret);
+    },
+    registerTestToken(
+      token: string,
+      principal: RegisteredTestTokenPrincipal,
+    ): void {
+      if (mode !== 'memory-test') {
+        throw new Error('registerTestToken is only permitted in memory-test mode');
+      }
+      const trimmed = token.trim();
+      if (!trimmed) {
+        throw new Error('registerTestToken requires a non-empty token string');
+      }
+      testTokens.set(trimmed, principal);
     },
     ensureDbMigrated,
   };

@@ -158,8 +158,9 @@ describe('scanPublicWriteForSecretsOrPii', () => {
     expect(scanPublicWriteForSecretsOrPii(urlScan.sanitizedText).safe).toBe(true);
   });
 
-  it('detects and redacts email addresses and phone numbers', () => {
-    const pii = 'Reach CEO at ceo@privatecorp.com or +1 (415) 555-0199 or 415-555-0142.';
+  it('detects and redacts email addresses and phone numbers including parenthesized forms', () => {
+    const pii =
+      'Reach CEO at ceo@privatecorp.com or +1 (415) 555-0199 or 415-555-0142 or (Contact: 415-555-0199) or (+1 415-555-0188) or ((415) 555-0177).';
     const scan = scanPublicWriteForSecretsOrPii(pii);
 
     expect(scan.safe).toBe(false);
@@ -168,7 +169,36 @@ describe('scanPublicWriteForSecretsOrPii', () => {
     expect(scan.sanitizedText).not.toContain('ceo@privatecorp.com');
     expect(scan.sanitizedText).not.toContain('555-0199');
     expect(scan.sanitizedText).not.toContain('555-0142');
+    expect(scan.sanitizedText).not.toContain('555-0188');
+    expect(scan.sanitizedText).not.toContain('555-0177');
     expect(scanPublicWriteForSecretsOrPii(scan.sanitizedText).safe).toBe(true);
+  });
+
+  it('detects slash-containing base64 secrets, expanded assignment keys, and quoted bearer tokens', () => {
+    const awsSecret = 'Leaked key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY in log';
+    const awsScan = scanPublicWriteForSecretsOrPii(awsSecret);
+    expect(awsScan.safe).toBe(false);
+    expect(awsScan.reasons).toContain('HIGH_ENTROPY_SECRET');
+    expect(awsScan.sanitizedText).not.toContain('wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY');
+
+    const assignments = [
+      'aws_secret_access_key=abcd1234efgh5678ijkl',
+      'refresh_token: "rt_live_9876543210abcdef"',
+      'webhook_secret=whsec_abcdef0123456789',
+      'token="tok_prod_1234567890abcdef"',
+    ];
+    for (const sample of assignments) {
+      const res = scanPublicWriteForSecretsOrPii(sample);
+      expect(res.safe).toBe(false);
+      expect(res.reasons).toContain('HIGH_ENTROPY_SECRET');
+      expect(scanPublicWriteForSecretsOrPii(res.sanitizedText).safe).toBe(true);
+    }
+
+    const quotedBearer = 'Authorization: Bearer "custom_secret_123456"';
+    const quotedScan = scanPublicWriteForSecretsOrPii(quotedBearer);
+    expect(quotedScan.safe).toBe(false);
+    expect(quotedScan.reasons).toContain('BEARER_SECRET');
+    expect(quotedScan.sanitizedText).not.toContain('custom_secret_123456');
   });
 
   it('runs in linear O(N) time without catastrophic backtracking on adversarial 100KB inputs', () => {
@@ -302,5 +332,54 @@ describe('buildCrosswalkMcpTools', () => {
     });
     expect(validProposal.isError).toBeFalsy();
     expect(proposals).toHaveLength(1);
+  });
+
+  it('blocks occupant impersonation, whitespace-only arguments, and unauthenticated deliverable inspection', async () => {
+    const { deps } = createMemoryMcpDeps({
+      deliverable: seededDeliverable,
+      events: seededEvents,
+    });
+    const registry = buildCrosswalkMcpTools(deps);
+
+    // 1. Occupant impersonation blocked on plaza.move and plaza.post_signal
+    const spoofMove = await registry.callTool(
+      'plaza.move',
+      { occupantId: 'bot-victim', x: 1, z: 2 },
+      { occupantId: 'bot-attacker' },
+    );
+    expect(spoofMove.isError).toBe(true);
+    expect(spoofMove.structuredContent?.code).toBe('UNAUTHORIZED_OCCUPANT');
+
+    const spoofSignal = await registry.callTool(
+      'plaza.post_signal',
+      { occupantId: 'bot-victim', message: 'Impersonated post' },
+      { occupantId: 'bot-attacker' },
+    );
+    expect(spoofSignal.isError).toBe(true);
+    expect(spoofSignal.structuredContent?.code).toBe('UNAUTHORIZED_OCCUPANT');
+
+    // 2. Whitespace-only string arguments rejected via .trim().min(1)
+    const wsSignal = await registry.callTool('plaza.post_signal', {
+      message: '     ',
+    });
+    expect(wsSignal.isError).toBe(true);
+    expect(wsSignal.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    const wsShardMove = await registry.callTool('plaza.move', {
+      x: 0,
+      z: 0,
+      shardId: '   ',
+    });
+    expect(wsShardMove.isError).toBe(true);
+    expect(wsShardMove.structuredContent?.code).toBe('INVALID_TOOL_ARGUMENTS');
+
+    // 3. Unauthenticated caller cannot pass arbitrary arguments.workspaceId to deliverables.inspect
+    const unauthInspect = await registry.callTool(
+      'deliverables.inspect',
+      { code: 'DLV-700', workspaceId: wsId },
+      { occupantId: 'unbound-visitor' },
+    );
+    expect(unauthInspect.isError).toBe(true);
+    expect(unauthInspect.structuredContent?.code).toBe('AUTHENTICATION_REQUIRED');
   });
 });

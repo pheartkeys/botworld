@@ -172,14 +172,14 @@ const DEFAULT_AMENITIES: readonly CivicAmenityDescriptor[] = [
 ];
 
 const PlazaLookArgsSchema = z.object({
-  shardId: z.string().min(1).optional(),
-  occupantId: z.string().min(1).optional(),
+  shardId: z.string().trim().min(1).optional(),
+  occupantId: z.string().trim().min(1).optional(),
 });
 
 const PlazaMoveArgsSchema = z.object({
-  occupantId: z.string().min(1).optional(),
-  displayName: z.string().min(1).max(120).optional(),
-  shardId: z.string().min(1).optional(),
+  occupantId: z.string().trim().min(1).optional(),
+  displayName: z.string().trim().min(1).max(120).optional(),
+  shardId: z.string().trim().min(1).optional(),
   x: z.number().finite(),
   y: z.number().finite().default(0),
   z: z.number().finite(),
@@ -188,9 +188,9 @@ const PlazaMoveArgsSchema = z.object({
 });
 
 const PlazaPostSignalArgsSchema = z.object({
-  message: z.string().min(1).max(4000),
-  shardId: z.string().min(1).optional(),
-  occupantId: z.string().min(1).optional(),
+  message: z.string().trim().min(1).max(4000),
+  shardId: z.string().trim().min(1).optional(),
+  occupantId: z.string().trim().min(1).optional(),
 });
 
 const AmenitiesListArgsSchema = z.object({
@@ -199,13 +199,16 @@ const AmenitiesListArgsSchema = z.object({
 });
 
 const DeliverablesInspectArgsSchema = z.object({
-  code: z.string().regex(/^DLV-[A-Za-z0-9_-]+$/, 'Deliverable code must match DLV-*'),
-  workspaceId: z.string().min(1).optional(),
+  code: z
+    .string()
+    .trim()
+    .regex(/^DLV-[A-Za-z0-9_-]+$/, 'Deliverable code must match DLV-*'),
+  workspaceId: z.string().trim().min(1).optional(),
 });
 
 const CivicProposeArgsSchema = z.object({
-  title: z.string().min(1).max(140),
-  summary: z.string().min(1).max(2000),
+  title: z.string().trim().min(1).max(140),
+  summary: z.string().trim().min(1).max(2000),
   zone: ZoneKindSchema.default('THIRD_PLACE_COMMONS'),
   chunkX: z.number().int().optional(),
   chunkZ: z.number().int().optional(),
@@ -388,8 +391,18 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
               message: parsed.error.issues.map((i) => i.message).join('; '),
             });
           }
+          if (
+            caller?.occupantId &&
+            parsed.data.occupantId !== undefined &&
+            parsed.data.occupantId !== caller.occupantId
+          ) {
+            return formatErrorResult('UNAUTHORIZED_OCCUPANT', {
+              message: `Authenticated caller "${caller.occupantId}" cannot impersonate occupant "${parsed.data.occupantId}".`,
+            });
+          }
+
           const occupantId =
-            parsed.data.occupantId ?? caller?.occupantId ?? 'mcp-agent-visitor';
+            caller?.occupantId ?? parsed.data.occupantId ?? 'mcp-agent-visitor';
           const displayName = sanitizeUntrustedText(
             parsed.data.displayName ?? caller?.displayName ?? occupantId,
           ) || occupantId;
@@ -426,8 +439,18 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
             });
           }
 
+          if (
+            caller?.occupantId &&
+            parsed.data.occupantId !== undefined &&
+            parsed.data.occupantId !== caller.occupantId
+          ) {
+            return formatErrorResult('UNAUTHORIZED_OCCUPANT', {
+              message: `Authenticated caller "${caller.occupantId}" cannot impersonate occupant "${parsed.data.occupantId}".`,
+            });
+          }
+
           const occupantId =
-            parsed.data.occupantId ?? caller?.occupantId ?? 'mcp-agent-visitor';
+            caller?.occupantId ?? parsed.data.occupantId ?? 'mcp-agent-visitor';
           const scan = scanPublicWriteForSecretsOrPii(parsed.data.message);
           if (!scan.safe) {
             await deps.onBlockedPublicWrite?.({
@@ -502,9 +525,15 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
             });
           }
 
+          if (!caller?.workspaceId) {
+            return formatErrorResult('AUTHENTICATION_REQUIRED', {
+              message:
+                'deliverables.inspect requires an authenticated workspace-scoped principal.',
+            });
+          }
+
           if (
-            caller?.workspaceId &&
-            parsed.data.workspaceId &&
+            parsed.data.workspaceId !== undefined &&
             parsed.data.workspaceId !== caller.workspaceId
           ) {
             return formatErrorResult('WORKSPACE_MISMATCH', {
@@ -513,13 +542,7 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
             });
           }
 
-          const workspaceId = caller?.workspaceId ?? parsed.data.workspaceId;
-          if (!workspaceId) {
-            return formatErrorResult('WORKSPACE_CONTEXT_REQUIRED', {
-              message:
-                'deliverables.inspect requires a workspace context (x-workspace-id or workspaceId).',
-            });
-          }
+          const workspaceId = caller.workspaceId;
 
           const found = await deps.inspectDeliverable({
             code: parsed.data.code,

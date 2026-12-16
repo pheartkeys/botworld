@@ -6,8 +6,8 @@ import {
   type DbPool,
 } from '@botworld/db';
 import {
+  authenticateRequest,
   readSingleHeader,
-  resolveRequestPrincipal,
   type WorldAuthConfig,
 } from './approvals.js';
 
@@ -20,9 +20,10 @@ export interface RegisterDeliverableRoutesDeps {
 }
 
 /**
- * Registers tenant-scoped `GET /api/deliverables/:code/passport`, executing inside
- * `withTenantContext` (`FORCE ROW LEVEL SECURITY`) and compiling validated A2UI v1.0
- * `DeliverablePassportCard` envelopes. Returns `404` when absent or hidden by RLS.
+ * Registers authenticated, tenant-scoped `GET /api/deliverables/:code/passport`, executing
+ * inside `withTenantContext` (`FORCE ROW LEVEL SECURITY`) using the verified principal's
+ * bound `workspaceId`. Rejects unauthenticated/invalid tokens with `401`, mismatched or
+ * missing workspace bindings with `403`, and absent/RLS-hidden deliverables with `404`.
  */
 export async function registerDeliverableRoutes(
   app: FastifyInstance,
@@ -31,27 +32,39 @@ export async function registerDeliverableRoutes(
   app.get<{ Params: { code: string } }>(
     '/api/deliverables/:code/passport',
     async (request, reply) => {
-      const principal = await resolveRequestPrincipal(request, deps.authConfig);
+      const auth = await authenticateRequest(request, deps.authConfig);
+
+      if (auth.status === 'anonymous') {
+        return reply.code(401).send({
+          code: 'AUTHENTICATION_REQUIRED',
+          message:
+            'Authenticated workspace session is required to inspect deliverable passports.',
+        });
+      }
+
+      if (auth.status === 'invalid_token') {
+        return reply.code(401).send({
+          code: 'INVALID_AUTH_TOKEN',
+          message: auth.reason,
+        });
+      }
+
+      const principal = auth.principal;
       const headerWorkspaceId = readSingleHeader(request.headers['x-workspace-id']);
 
-      if (
-        principal?.workspaceId &&
-        headerWorkspaceId &&
-        headerWorkspaceId !== principal.workspaceId
-      ) {
+      if (!principal.workspaceId) {
+        return reply.code(403).send({
+          code: 'WORKSPACE_SCOPE_REQUIRED',
+          message:
+            'Authenticated principal is not bound to an authorized workspace.',
+        });
+      }
+
+      if (headerWorkspaceId && headerWorkspaceId !== principal.workspaceId) {
         return reply.code(403).send({
           code: 'WORKSPACE_MISMATCH',
           message:
             'Header x-workspace-id does not match authenticated token workspace.',
-        });
-      }
-
-      const workspaceId = principal?.workspaceId ?? headerWorkspaceId;
-      if (!workspaceId) {
-        return reply.code(400).send({
-          code: 'WORKSPACE_CONTEXT_REQUIRED',
-          message:
-            'Missing x-workspace-id header or workspace-scoped authorization.',
         });
       }
 
@@ -68,8 +81,8 @@ export async function registerDeliverableRoutes(
       const found = await withTenantContext(
         deps.dbPool,
         {
-          workspaceId,
-          occupantId: principal?.occupantId,
+          workspaceId: principal.workspaceId,
+          occupantId: principal.occupantId,
         },
         async (tx) => {
           const deliverable = await DeliverablesRepo.getDeliverableByCode(tx, code);

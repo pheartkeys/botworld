@@ -37,10 +37,10 @@ const AWS_ACCESS_KEY_RE = /^(?:AKIA|ASIA)[0-9A-Z]{12,24}$/;
 const STRIPE_KEY_RE = /^(?:rk|pk|sk)_(?:live|test)_[A-Za-z0-9]{12,}$/;
 const BASE64URL_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
 const HEX_SECRET_RE = /^[0-9a-fA-F]{40,128}$/;
+const SLASH_BASE64_SECRET_RE = /^(?!\/)(?!.*\/\/)[A-Za-z0-9+/]{32,512}={0,2}$/;
 
 const SECRET_ASSIGNMENT_KEYS = new Set([
   'api_key',
-  'api-key',
   'apikey',
   'secret',
   'secret_key',
@@ -50,6 +50,13 @@ const SECRET_ASSIGNMENT_KEYS = new Set([
   'access_token',
   'auth_token',
   'private_key',
+  'aws_secret_access_key',
+  'refresh_token',
+  'webhook_secret',
+  'token',
+  'signing_secret',
+  'bearer_token',
+  'session_token',
 ]);
 
 function isAsciiDigit(code: number): boolean {
@@ -292,16 +299,30 @@ function scanSecretTokensLinear(
     while (i < text.length && isSecretTokenCoreChar(text.charCodeAt(i))) {
       i++;
     }
-    // Include up to 2 trailing '=' base64 padding chars
-    let eqCount = 0;
-    while (i < text.length && text.charCodeAt(i) === 61 && eqCount < 2) {
-      const afterEq = i + 1 < text.length ? text.charCodeAt(i + 1) : -1;
-      if (afterEq !== -1 && isSecretTokenCoreChar(afterEq)) {
-        // '=' is an assignment separator between key=value, not trailing base64 padding
-        break;
+    const coreEnd = i;
+    const coreLower =
+      coreEnd - start >= 3 && coreEnd - start <= 48
+        ? text.slice(start, coreEnd).toLowerCase()
+        : '';
+    const isAssignmentKeyName =
+      coreLower.length > 0 &&
+      SECRET_ASSIGNMENT_KEYS.has(coreLower.replace(/-/g, '_'));
+
+    // Include up to 2 trailing '=' base64 padding chars on non-key tokens
+    if (!isAssignmentKeyName && coreEnd - start >= 14) {
+      let eqCount = 0;
+      while (i < text.length && text.charCodeAt(i) === 61 && eqCount < 2) {
+        const afterEq = i + 1 < text.length ? text.charCodeAt(i + 1) : -1;
+        if (
+          afterEq !== -1 &&
+          (isSecretTokenCoreChar(afterEq) || afterEq === 34 || afterEq === 39)
+        ) {
+          // '=' is an assignment separator between key=value, not trailing base64 padding
+          break;
+        }
+        i++;
+        eqCount++;
       }
-      i++;
-      eqCount++;
     }
 
     const end = i;
@@ -322,11 +343,11 @@ function scanSecretTokensLinear(
       !sawAssignmentDelimiter &&
       prevWordEnd !== -1 &&
       start - prevWordEnd <= 8 &&
-      /^[ \t]+$/.test(text.slice(prevWordEnd, start));
+      /^[ \t]+['"]?$/.test(text.slice(prevWordEnd, start));
 
     const precededBySecretKeyAssignment =
       sawAssignmentDelimiter &&
-      SECRET_ASSIGNMENT_KEYS.has(prevWordLower) &&
+      SECRET_ASSIGNMENT_KEYS.has(prevWordLower.replace(/-/g, '_')) &&
       prevWordEnd !== -1 &&
       start - prevWordEnd <= 12;
 
@@ -374,6 +395,7 @@ function scanSecretTokensLinear(
       } else if (token.includes('/')) {
         // Inspect slash-delimited URL/path segments so keys embedded in URLs cannot slip past
         let segCursor = 0;
+        let matchedSegment = false;
         for (const seg of token.split('/')) {
           const segStart = start + segCursor;
           const segEnd = segStart + seg.length;
@@ -381,9 +403,61 @@ function scanSecretTokensLinear(
           if (seg.length >= 16) {
             if (isJwtToken(seg)) {
               spans.push({ start: segStart, end: segEnd, reason: 'JWT_TOKEN' });
+              matchedSegment = true;
             } else if (isKnownApiKeyPrefix(seg)) {
               spans.push({ start: segStart, end: segEnd, reason: 'API_KEY' });
+              matchedSegment = true;
+            } else if (
+              seg.length >= 32 &&
+              seg.length <= 512 &&
+              !UUID_EXACT_RE.test(seg)
+            ) {
+              if (HEX_SECRET_RE.test(seg) && shannonEntropy(seg) >= 3.3) {
+                spans.push({
+                  start: segStart,
+                  end: segEnd,
+                  reason: 'HIGH_ENTROPY_SECRET',
+                });
+                matchedSegment = true;
+              } else {
+                const segClasses = analyzeCharClasses(seg);
+                if (
+                  segClasses.hasDigit &&
+                  segClasses.hasUpper &&
+                  segClasses.hasLower &&
+                  shannonEntropy(seg) >= 3.85
+                ) {
+                  spans.push({
+                    start: segStart,
+                    end: segEnd,
+                    reason: 'HIGH_ENTROPY_SECRET',
+                  });
+                  matchedSegment = true;
+                }
+              }
             }
+          }
+        }
+
+        // Full-token check for slash-containing Base64 secrets (e.g. 40-char AWS Secret Access Keys)
+        if (
+          !matchedSegment &&
+          !token.endsWith('/') &&
+          !token.startsWith('http') &&
+          SLASH_BASE64_SECRET_RE.test(token)
+        ) {
+          const classes = analyzeCharClasses(token);
+          if (
+            classes.hasDigit &&
+            classes.hasUpper &&
+            classes.hasLower &&
+            shannonEntropy(token) >= 3.85
+          ) {
+            spans.push({
+              start,
+              end: cleanEnd,
+              reason: 'HIGH_ENTROPY_SECRET',
+            });
           }
         }
       } else if (
@@ -416,7 +490,7 @@ function scanSecretTokensLinear(
       }
     }
 
-    if (tokenLen >= 3 && tokenLen <= 32) {
+    if (tokenLen >= 3 && tokenLen <= 48) {
       prevWordLower = token.toLowerCase();
       prevWordEnd = cleanEnd;
     } else {
@@ -653,6 +727,7 @@ function scanPhonesLinear(text: string, spans: RedactionSpan[]): void {
     let currentGroup = 0;
     let firstDigitCode = -1;
     let totalDigits = 0;
+    let openParens = 0;
     let overflowed = false;
 
     while (j < text.length) {
@@ -672,12 +747,17 @@ function scanPhonesLinear(text: string, spans: RedactionSpan[]): void {
       }
 
       if (ch === 40) {
-        // '(' allowed before digits if followed by a digit
-        if (j + 1 < text.length && isAsciiDigit(text.charCodeAt(j + 1))) {
+        // '(' allowed before digits only when no '(' is currently open inside this candidate
+        if (
+          openParens === 0 &&
+          j + 1 < text.length &&
+          isAsciiDigit(text.charCodeAt(j + 1))
+        ) {
           if (currentGroup > 0) {
             digitGroups.push(currentGroup);
             currentGroup = 0;
           }
+          openParens++;
           j++;
           continue;
         }
@@ -685,8 +765,9 @@ function scanPhonesLinear(text: string, spans: RedactionSpan[]): void {
       }
 
       if (ch === 41) {
-        // ')' allowed directly after a digit group
-        if (currentGroup > 0) {
+        // ')' allowed only when matching an '(' opened inside this candidate
+        if (openParens > 0 && currentGroup > 0) {
+          openParens--;
           digitGroups.push(currentGroup);
           currentGroup = 0;
           j++;
@@ -740,6 +821,7 @@ function scanPhonesLinear(text: string, spans: RedactionSpan[]): void {
 
     const candidate = text.slice(i, j);
     if (
+      openParens === 0 &&
       firstDigitCode !== -1 &&
       isValidPhoneCandidate(candidate, hasPlus, digitGroups, firstDigitCode)
     ) {
@@ -749,8 +831,13 @@ function scanPhonesLinear(text: string, spans: RedactionSpan[]): void {
         reason: 'PHONE_PII',
       });
       i = j;
+    } else if (isAsciiDigit(c)) {
+      i++;
+      while (i < text.length && isAsciiDigit(text.charCodeAt(i))) {
+        i++;
+      }
     } else {
-      i = Math.max(i + 1, j);
+      i += 1;
     }
   }
 }

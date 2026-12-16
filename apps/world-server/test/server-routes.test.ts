@@ -9,8 +9,10 @@ import {
 import { DeliverableLifecycleService } from '../src/deliverables/lifecycle-service.js';
 import {
   buildWorldServer,
+  issueAgentSessionToken,
   issueHumanSessionToken,
   verifyApprovalGrant,
+  verifyHumanSessionToken,
 } from '../src/server.js';
 
 describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
@@ -193,12 +195,16 @@ describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
       'civic.propose',
     ]);
 
+    const agent77Token = app.world.issueAgentSessionToken({
+      occupantId: 'agent-77',
+      kind: 'FREE_AGENT_BOT',
+    });
+
     const moveRes = await app.inject({
       method: 'POST',
       url: '/mcp',
       headers: {
-        authorization: 'Bearer mcp_agent_tok_77',
-        'x-occupant-id': 'agent-77',
+        authorization: `Bearer ${agent77Token}`,
       },
       payload: {
         jsonrpc: '2.0',
@@ -266,11 +272,83 @@ describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
       dbPool: pool,
     });
 
+    const wsAToken = app.world.issueAgentSessionToken({
+      occupantId: 'bot-alpha',
+      workspaceId: wsA,
+    });
+    const wsBToken = app.world.issueAgentSessionToken({
+      occupantId: 'bot-beta',
+      workspaceId: wsB,
+    });
+    const wsCToken = app.world.issueAgentSessionToken({
+      occupantId: 'bot-charlie',
+      workspaceId: wsC,
+    });
+
+    // 0. Adversarial auth gates: unauthenticated (even with x-workspace-id), invalid bearer, and mismatched workspace
+    const unauthPassport = await app.inject({
+      method: 'GET',
+      url: '/api/deliverables/DLV-901/passport',
+      headers: { 'x-workspace-id': wsA },
+    });
+    expect(unauthPassport.statusCode).toBe(401);
+
+    const invalidBearerPassport = await app.inject({
+      method: 'GET',
+      url: '/api/deliverables/DLV-901/passport',
+      headers: {
+        authorization: 'Bearer bw_agent.tampered.invalid',
+        'x-workspace-id': wsA,
+      },
+    });
+    expect(invalidBearerPassport.statusCode).toBe(401);
+
+    const mismatchHeaderPassport = await app.inject({
+      method: 'GET',
+      url: '/api/deliverables/DLV-901/passport',
+      headers: {
+        authorization: `Bearer ${wsCToken}`,
+        'x-workspace-id': wsA,
+      },
+    });
+    expect(mismatchHeaderPassport.statusCode).toBe(403);
+
+    const unauthMcpInspect = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      payload: {
+        jsonrpc: '2.0',
+        id: 'inspect-unauth',
+        method: 'tools/call',
+        params: {
+          name: 'deliverables.inspect',
+          arguments: { code: 'DLV-901', workspaceId: wsA },
+        },
+      },
+    });
+    expect(unauthMcpInspect.statusCode).toBe(401);
+
+    const crossTenantMcpInspect = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${wsCToken}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 'inspect-mismatch',
+        method: 'tools/call',
+        params: {
+          name: 'deliverables.inspect',
+          arguments: { code: 'DLV-901', workspaceId: wsA },
+        },
+      },
+    });
+    expect(crossTenantMcpInspect.statusCode).toBe(403);
+
     // 1. Owning workspace A receives 200 with 3 valid A2UI v1.0 DeliverablePassportCard envelopes
     const ownerRes = await app.inject({
       method: 'GET',
       url: '/api/deliverables/DLV-901/passport',
-      headers: { 'x-workspace-id': wsA },
+      headers: { authorization: `Bearer ${wsAToken}` },
     });
     expect(ownerRes.statusCode).toBe(200);
     const ownerBody = ownerRes.json();
@@ -286,7 +364,7 @@ describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
     const crossTenantRes = await app.inject({
       method: 'GET',
       url: '/api/deliverables/DLV-901/passport',
-      headers: { 'x-workspace-id': wsC },
+      headers: { authorization: `Bearer ${wsCToken}` },
     });
     expect(crossTenantRes.statusCode).toBe(404);
 
@@ -294,7 +372,7 @@ describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
     const missingRes = await app.inject({
       method: 'GET',
       url: '/api/deliverables/DLV-DOES-NOT-EXIST/passport',
-      headers: { 'x-workspace-id': wsA },
+      headers: { authorization: `Bearer ${wsAToken}` },
     });
     expect(missingRes.statusCode).toBe(404);
 
@@ -316,7 +394,7 @@ describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
     const partnerActiveRes = await app.inject({
       method: 'GET',
       url: '/api/deliverables/DLV-901/passport',
-      headers: { 'x-workspace-id': wsB },
+      headers: { authorization: `Bearer ${wsBToken}` },
     });
     expect(partnerActiveRes.statusCode).toBe(200);
     expect(partnerActiveRes.json().envelopes).toHaveLength(3);
@@ -326,8 +404,7 @@ describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
       method: 'POST',
       url: '/mcp',
       headers: {
-        authorization: 'Bearer mcp_agent_tok_partner',
-        'x-workspace-id': wsB,
+        authorization: `Bearer ${wsBToken}`,
       },
       payload: {
         jsonrpc: '2.0',
@@ -350,12 +427,123 @@ describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
     const partnerRevokedRes = await app.inject({
       method: 'GET',
       url: '/api/deliverables/DLV-901/passport',
-      headers: { 'x-workspace-id': wsB },
+      headers: { authorization: `Bearer ${wsBToken}` },
     });
     expect(partnerRevokedRes.statusCode).toBe(404);
 
     await app.close();
     await pool.end();
+  });
+
+  it('enforces_live_mode_signed_tokens_secret_strength_and_jsonrpc_internal_error_containment', async () => {
+    // 1. Weak or empty signing secrets fail fast (both explicit prop and BOTWORLD_APPROVAL_SECRET env)
+    await expect(
+      buildWorldServer({ mode: 'memory-test', approvalSigningSecret: '   ' }),
+    ).rejects.toThrow();
+    await expect(
+      buildWorldServer({ mode: 'memory-test', approvalSigningSecret: 'too-short' }),
+    ).rejects.toThrow();
+
+    const prevEnvSecret = process.env.BOTWORLD_APPROVAL_SECRET;
+    process.env.BOTWORLD_APPROVAL_SECRET = '';
+    try {
+      await expect(buildWorldServer({ mode: 'memory-test' })).rejects.toThrow();
+    } finally {
+      if (prevEnvSecret === undefined) {
+        delete process.env.BOTWORLD_APPROVAL_SECRET;
+      } else {
+        process.env.BOTWORLD_APPROVAL_SECRET = prevEnvSecret;
+      }
+    }
+    expect(() =>
+      issueAgentSessionToken({ occupantId: 'bot-1' }, 'short'),
+    ).toThrow();
+    expect(verifyHumanSessionToken('bw_human.a.b', 'short')).toBeNull();
+    expect(
+      verifyApprovalGrant(
+        'grant_appr-1_1000_' + 'a'.repeat(64),
+        { approvalId: 'appr-1', occupantId: 'h-1' },
+        'short',
+      ),
+    ).toBe(false);
+
+    // 2. In live mode, unverified mcp_agent_* bearer tokens are rejected with 401 on /mcp
+    const secret = 'live-mode-strong-signing-secret-32b';
+    const liveApp = await buildWorldServer({
+      mode: 'live',
+      dbPool: createDbPool('pglite://memory'),
+      closeDbPoolOnShutdown: true,
+      approvalSigningSecret: secret,
+    });
+
+    const unverifiedLiveAgent = await liveApp.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: 'Bearer mcp_agent_tok_123' },
+      payload: {
+        jsonrpc: '2.0',
+        id: 'live-1',
+        method: 'tools/list',
+      },
+    });
+    expect(unverifiedLiveAgent.statusCode).toBe(401);
+
+    const signedLiveAgent = issueAgentSessionToken(
+      {
+        occupantId: 'bot-live-1',
+        workspaceId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      },
+      secret,
+    );
+    const verifiedLiveCall = await liveApp.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${signedLiveAgent}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 'live-2',
+        method: 'tools/list',
+      },
+    });
+    expect(verifiedLiveCall.statusCode).toBe(200);
+    await liveApp.close();
+
+    // 3. Unexpected exception inside tool dependency returns JSON-RPC -32603 instead of HTTP 500
+    const brokenPool = {
+      async query() {
+        throw new Error('simulated database crash');
+      },
+      async connect() {
+        throw new Error('simulated database crash');
+      },
+      async end() {},
+    };
+    const faultApp = await buildWorldServer({
+      mode: 'memory-test',
+      dbPool: brokenPool,
+      autoMigrate: false,
+    });
+    const faultToken = faultApp.world.issueAgentSessionToken({
+      occupantId: 'bot-fault',
+      workspaceId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+    });
+    const faultRes = await faultApp.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${faultToken}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 'fault-1',
+        method: 'tools/call',
+        params: {
+          name: 'deliverables.inspect',
+          arguments: { code: 'DLV-500' },
+        },
+      },
+    });
+    expect(faultRes.statusCode).toBe(200);
+    expect(faultRes.json().error.code).toBe(-32603);
+    await faultApp.close();
   });
 
   it('wires_utility_grid_simulation_lifecycle_and_ws_world_cleanly_on_build_and_close', async () => {
@@ -372,6 +560,11 @@ describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
     expect(health.json().status).toBe('ok');
 
     const wsId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    app.world.registerTestToken('mcp_agent_tok_meter', {
+      occupantId: 'bot-meter',
+      kind: 'WORKSPACE_BOT',
+      workspaceId: wsId,
+    });
 
     // Blocked public MCP write increments workspace SAFETY_SCRUB_PLANT meter
     const blocked = await app.inject({
