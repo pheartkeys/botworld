@@ -40,7 +40,10 @@ export interface InboundMailReply {
   provider?: string;
   externalMessageId: string;
   threadExternalId?: string;
+  threadId?: string;
+  inReplyTo?: string;
   fromEmail: string;
+  toEmail?: string;
   fromName?: string;
   subject?: string;
   body: string;
@@ -98,27 +101,45 @@ export class UnifiedInboxService {
     auth: SocialAuthContext,
     mode: AdapterMode = 'SANDBOX',
   ): void {
-    const list = this.connections.get(workspaceId) ?? [];
+    const cleanWs = workspaceId.trim();
+    if (!cleanWs) {
+      throw new Error('workspaceId must be non-empty');
+    }
+    if (auth.workspaceId && auth.workspaceId !== cleanWs) {
+      throw new SocialConnectorError(
+        'SOCIAL_AUTH_MISSING',
+        403,
+        `Inbox connection auth.workspaceId "${auth.workspaceId}" does not match workspace "${cleanWs}"`,
+      );
+    }
+    const list = this.connections.get(cleanWs) ?? [];
     const filtered = list.filter((entry) => entry.platform !== auth.platform);
     filtered.push({
       platform: auth.platform,
       mode,
-      auth: { ...auth, workspaceId },
+      auth: { ...auth, workspaceId: cleanWs },
     });
-    this.connections.set(workspaceId, filtered);
+    this.connections.set(cleanWs, filtered);
   }
 
   private resolveSyncTargets(workspaceId: string): WorkspaceConnectionEntry[] {
     const forceSandbox = process.env.BOTWORLD_SANDBOX_MODE === 'true';
     const registered = this.connections.get(workspaceId);
     if (registered && registered.length > 0) {
-      return forceSandbox
-        ? registered.map((entry) => ({
-            ...entry,
-            mode: 'SANDBOX' as const,
-            auth: { ...entry.auth, workspaceId },
-          }))
-        : registered;
+      return registered.map((entry) => {
+        if (entry.auth.workspaceId && entry.auth.workspaceId !== workspaceId) {
+          throw new SocialConnectorError(
+            'SOCIAL_AUTH_MISSING',
+            403,
+            `Inbox connection auth.workspaceId "${entry.auth.workspaceId}" does not match workspace "${workspaceId}"`,
+          );
+        }
+        return {
+          ...entry,
+          mode: forceSandbox ? ('SANDBOX' as const) : entry.mode,
+          auth: { ...entry.auth, workspaceId },
+        };
+      });
     }
 
     return SOCIAL_PLATFORMS.map((platform) => ({
@@ -338,11 +359,17 @@ export class UnifiedInboxService {
     this.mailDedupKeys.add(dedupKey);
 
     const receivedAtMs = msg.receivedAtMs ?? this.nowMs();
+    const resolvedThreadId =
+      msg.threadExternalId ??
+      msg.threadId ??
+      msg.inReplyTo ??
+      msg.externalMessageId;
+
     await this.linkLeadToCrm(
       {
         workspaceId: cleanWsId,
         sourcePlatform: 'email',
-        threadExternalId: msg.threadExternalId ?? msg.externalMessageId,
+        threadExternalId: resolvedThreadId,
         externalMessageId: msg.externalMessageId,
         authorHandle: msg.fromEmail,
         body: msg.body,
@@ -353,7 +380,11 @@ export class UnifiedInboxService {
     );
 
     const list = this.mailRepliesByWorkspace.get(cleanWsId) ?? [];
-    list.push({ ...msg, receivedAtMs });
+    list.push({
+      ...msg,
+      threadExternalId: resolvedThreadId,
+      receivedAtMs,
+    });
     this.mailRepliesByWorkspace.set(cleanWsId, list);
   }
 

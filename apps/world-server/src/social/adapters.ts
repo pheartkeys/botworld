@@ -15,6 +15,7 @@ import {
 import {
   assertPlatformCharLimit,
   SocialConnectorError,
+  validateSafeHttpsApiBaseUrl,
   type SocialAuthContext,
   type SocialConnectorAdapter,
   type SocialPublishPayload,
@@ -43,8 +44,10 @@ function createEmptyBucket(): SandboxWorkspaceBucket {
 }
 
 /**
- * Deterministic in-memory Sandbox social adapter isolated per workspace (with unscoped fallback
- * only for seed calls that omit `workspaceId`).
+ * Deterministic in-memory Sandbox social adapter isolated per workspace.
+ * Unscoped `INBOUND` seed messages land in `DEFAULT_SANDBOX_BUCKET` and are
+ * atomically drained into the first syncing workspace so tenants never share state.
+ * `OUTBOUND` messages and `publish` calls never touch `DEFAULT_SANDBOX_BUCKET`.
  */
 export class SandboxSocialAdapter implements SocialConnectorAdapter {
   readonly mode: AdapterMode = 'SANDBOX';
@@ -64,11 +67,26 @@ export class SandboxSocialAdapter implements SocialConnectorAdapter {
     return bucket;
   }
 
-  private resolveWriteKey(
+  private resolveIsolatedKey(
     auth: SocialAuthContext,
     payloadWorkspaceId?: string,
   ): string {
-    return auth.workspaceId?.trim() || payloadWorkspaceId?.trim() || DEFAULT_SANDBOX_BUCKET;
+    return (
+      auth.workspaceId?.trim() ||
+      payloadWorkspaceId?.trim() ||
+      `acct:${auth.accountId}`
+    );
+  }
+
+  private resolveInboundSeedKey(
+    auth: SocialAuthContext,
+    payloadWorkspaceId?: string,
+  ): string {
+    return (
+      auth.workspaceId?.trim() ||
+      payloadWorkspaceId?.trim() ||
+      DEFAULT_SANDBOX_BUCKET
+    );
   }
 
   async publish(
@@ -76,7 +94,7 @@ export class SandboxSocialAdapter implements SocialConnectorAdapter {
     payload: SocialPublishPayload,
   ): Promise<SocialPublishResult> {
     assertPlatformCharLimit(this.platform, payload.text);
-    const key = this.resolveWriteKey(auth, payload.workspaceId);
+    const key = this.resolveIsolatedKey(auth, payload.workspaceId);
     const bucket = this.getOrCreateBucket(key);
     bucket.seq += 1;
 
@@ -97,7 +115,12 @@ export class SandboxSocialAdapter implements SocialConnectorAdapter {
     payload: SocialReplyOrDmPayload,
   ): Promise<SocialRemoteMessage> {
     assertPlatformCharLimit(this.platform, payload.text);
-    const key = this.resolveWriteKey(auth, payload.workspaceId);
+    const direction = payload.direction ?? 'INBOUND';
+    const key =
+      direction === 'OUTBOUND'
+        ? this.resolveIsolatedKey(auth, payload.workspaceId)
+        : this.resolveInboundSeedKey(auth, payload.workspaceId);
+
     const bucket = this.getOrCreateBucket(key);
     bucket.seq += 1;
 
@@ -106,15 +129,16 @@ export class SandboxSocialAdapter implements SocialConnectorAdapter {
       payload.externalMessageId?.trim() ||
       `sbx-msg:${this.platform}:${key}:${bucket.seq}`;
 
+    const scopedWs = auth.workspaceId?.trim() || payload.workspaceId?.trim();
     const message: SocialRemoteMessage = {
       platform: this.platform,
       threadExternalId: payload.threadExternalId,
       externalMessageId,
-      direction: payload.direction ?? 'INBOUND',
+      direction,
       authorHandle: payload.authorHandle ?? `@${auth.accountId}`,
       body: payload.text,
       createdAtMs,
-      ...(key !== DEFAULT_SANDBOX_BUCKET ? { workspaceId: key } : {}),
+      ...(scopedWs ? { workspaceId: scopedWs } : {}),
     };
 
     const alreadyStored = bucket.messages.some(
@@ -131,11 +155,32 @@ export class SandboxSocialAdapter implements SocialConnectorAdapter {
     sinceMs?: number,
   ): Promise<SocialRemoteMessage[]> {
     const wsKey = auth.workspaceId?.trim();
-    const scoped = wsKey ? (this.buckets.get(wsKey)?.messages ?? []) : [];
-    const unscoped = this.buckets.get(DEFAULT_SANDBOX_BUCKET)?.messages ?? [];
-    const combined = wsKey ? [...scoped, ...unscoped] : [...unscoped];
+    const targetKey = wsKey || `acct:${auth.accountId}`;
 
-    return combined
+    // Atomically claim & drain any unscoped seed messages into the first syncing workspace/account.
+    const defaultBucket = this.buckets.get(DEFAULT_SANDBOX_BUCKET);
+    if (defaultBucket && defaultBucket.messages.length > 0) {
+      const claimed = defaultBucket.messages.splice(
+        0,
+        defaultBucket.messages.length,
+      );
+      const targetBucket = this.getOrCreateBucket(targetKey);
+      for (const msg of claimed) {
+        const stamped: SocialRemoteMessage = wsKey
+          ? { ...msg, workspaceId: wsKey }
+          : { ...msg };
+        if (
+          !targetBucket.messages.some(
+            (m) => m.externalMessageId === stamped.externalMessageId,
+          )
+        ) {
+          targetBucket.messages.push(stamped);
+        }
+      }
+    }
+
+    const scoped = this.buckets.get(targetKey)?.messages ?? [];
+    return scoped
       .filter((msg) => sinceMs === undefined || msg.createdAtMs >= sinceMs)
       .map((msg) => ({ ...msg }));
   }
@@ -144,8 +189,8 @@ export class SandboxSocialAdapter implements SocialConnectorAdapter {
     auth: SocialAuthContext,
     externalPostId: string,
   ): Promise<SocialEngagementMetrics> {
-    const wsKey = auth.workspaceId?.trim() || DEFAULT_SANDBOX_BUCKET;
-    const stored = this.buckets.get(wsKey)?.metricsByPostId.get(externalPostId);
+    const key = this.resolveIsolatedKey(auth);
+    const stored = this.buckets.get(key)?.metricsByPostId.get(externalPostId);
     return (
       stored ?? {
         likes: 0,
@@ -186,8 +231,17 @@ function buildSafeHttpError(
   );
 }
 
-function trimBaseUrl(rawUrl: string | undefined, defaultUrl: string): string {
-  return (rawUrl ?? defaultUrl).replace(/\/+$/, '');
+async function resolveSafeBaseUrl(
+  rawUrl: string | undefined,
+  defaultUrl: string,
+  fetchImpl: typeof fetch,
+  requirePureOrigin: boolean,
+): Promise<string> {
+  const candidate = rawUrl ?? defaultUrl;
+  return validateSafeHttpsApiBaseUrl(candidate, {
+    requirePureOrigin,
+    resolveDns: fetchImpl === globalThis.fetch,
+  });
 }
 
 function assertAccessToken(auth: SocialAuthContext): void {
@@ -217,7 +271,12 @@ export class XLiveAdapter implements SocialConnectorAdapter {
     assertPlatformCharLimit(this.platform, payload.text);
     assertAccessToken(auth);
 
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://api.x.com');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://api.x.com',
+      this.fetchImpl,
+      false,
+    );
     const url = `${base}/2/tweets`;
     const body: Record<string, unknown> = { text: payload.text };
     if (payload.replyToExternalPostId) {
@@ -229,6 +288,7 @@ export class XLiveAdapter implements SocialConnectorAdapter {
 
     const res = await this.fetchImpl(url, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${auth.accessToken}`,
         'Content-Type': 'application/json',
@@ -263,7 +323,12 @@ export class XLiveAdapter implements SocialConnectorAdapter {
     assertPlatformCharLimit(this.platform, payload.text);
     assertAccessToken(auth);
 
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://api.x.com');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://api.x.com',
+      this.fetchImpl,
+      false,
+    );
     const url = payload.isDm
       ? `${base}/2/dm_conversations/with/${encodeURIComponent(payload.threadExternalId)}/messages`
       : `${base}/2/tweets`;
@@ -273,6 +338,7 @@ export class XLiveAdapter implements SocialConnectorAdapter {
 
     const res = await this.fetchImpl(url, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${auth.accessToken}`,
         'Content-Type': 'application/json',
@@ -305,10 +371,16 @@ export class XLiveAdapter implements SocialConnectorAdapter {
     sinceMs?: number,
   ): Promise<SocialRemoteMessage[]> {
     assertAccessToken(auth);
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://api.x.com');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://api.x.com',
+      this.fetchImpl,
+      false,
+    );
     const url = `${base}/2/users/${encodeURIComponent(auth.accountId)}/mentions`;
     const res = await this.fetchImpl(url, {
       method: 'GET',
+      redirect: 'error',
       headers: { Authorization: `Bearer ${auth.accessToken}` },
     });
     if (!res.ok) {
@@ -344,6 +416,23 @@ export class BlueskyAtprotoAdapter implements SocialConnectorAdapter {
 
   constructor(private readonly fetchImpl: typeof fetch = globalThis.fetch) {}
 
+  private async resolveSafePdsOrigin(auth: SocialAuthContext): Promise<string> {
+    if (auth.pdsUrl !== undefined) {
+      return resolveSafeBaseUrl(
+        auth.pdsUrl,
+        'https://bsky.social',
+        this.fetchImpl,
+        true,
+      );
+    }
+    return resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://bsky.social',
+      this.fetchImpl,
+      true,
+    );
+  }
+
   private async dpopFetch(
     auth: SocialAuthContext,
     method: 'GET' | 'POST',
@@ -376,6 +465,7 @@ export class BlueskyAtprotoAdapter implements SocialConnectorAdapter {
       }
       return this.fetchImpl(url, {
         method,
+        redirect: 'error',
         headers,
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       });
@@ -404,7 +494,7 @@ export class BlueskyAtprotoAdapter implements SocialConnectorAdapter {
     payload: SocialPublishPayload,
   ): Promise<SocialPublishResult> {
     assertPlatformCharLimit(this.platform, payload.text);
-    const pds = trimBaseUrl(auth.pdsUrl ?? auth.apiBaseUrl, 'https://bsky.social');
+    const pds = await this.resolveSafePdsOrigin(auth);
     const url = `${pds}/xrpc/com.atproto.repo.createRecord`;
 
     const nowMs = payload.nowMs ?? Date.now();
@@ -442,7 +532,7 @@ export class BlueskyAtprotoAdapter implements SocialConnectorAdapter {
     payload: SocialReplyOrDmPayload,
   ): Promise<SocialRemoteMessage> {
     assertPlatformCharLimit(this.platform, payload.text);
-    const pds = trimBaseUrl(auth.pdsUrl ?? auth.apiBaseUrl, 'https://bsky.social');
+    const pds = await this.resolveSafePdsOrigin(auth);
     const nowMs = payload.createdAtMs ?? Date.now();
     const url = payload.isDm
       ? `${pds}/xrpc/chat.bsky.convo.sendMessage`
@@ -487,7 +577,7 @@ export class BlueskyAtprotoAdapter implements SocialConnectorAdapter {
     auth: SocialAuthContext,
     sinceMs?: number,
   ): Promise<SocialRemoteMessage[]> {
-    const pds = trimBaseUrl(auth.pdsUrl ?? auth.apiBaseUrl, 'https://bsky.social');
+    const pds = await this.resolveSafePdsOrigin(auth);
     const url = `${pds}/xrpc/app.bsky.notification.listNotifications`;
     const res = await this.dpopFetch(auth, 'GET', url);
     if (!res.ok) {
@@ -544,10 +634,16 @@ export class LinkedInLiveAdapter implements SocialConnectorAdapter {
     assertPlatformCharLimit(this.platform, payload.text);
     assertAccessToken(auth);
 
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://api.linkedin.com');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://api.linkedin.com',
+      this.fetchImpl,
+      false,
+    );
     const url = `${base}/rest/posts`;
     const res = await this.fetchImpl(url, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${auth.accessToken}`,
         'Content-Type': 'application/json',
@@ -594,10 +690,16 @@ export class LinkedInLiveAdapter implements SocialConnectorAdapter {
     assertPlatformCharLimit(this.platform, payload.text);
     assertAccessToken(auth);
 
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://api.linkedin.com');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://api.linkedin.com',
+      this.fetchImpl,
+      false,
+    );
     const url = `${base}/rest/socialActions/${encodeURIComponent(payload.threadExternalId)}/comments`;
     const res = await this.fetchImpl(url, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${auth.accessToken}`,
         'Content-Type': 'application/json',
@@ -633,10 +735,16 @@ export class LinkedInLiveAdapter implements SocialConnectorAdapter {
     sinceMs?: number,
   ): Promise<SocialRemoteMessage[]> {
     assertAccessToken(auth);
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://api.linkedin.com');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://api.linkedin.com',
+      this.fetchImpl,
+      false,
+    );
     const url = `${base}/rest/socialActions/${encodeURIComponent(this.resolveAuthorUrn(auth))}/comments`;
     const res = await this.fetchImpl(url, {
       method: 'GET',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${auth.accessToken}`,
         'Linkedin-Version': '202411',
@@ -686,7 +794,12 @@ export class InstagramLiveAdapter implements SocialConnectorAdapter {
     assertPlatformCharLimit(this.platform, payload.text);
     assertAccessToken(auth);
 
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://graph.facebook.com/v21.0');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://graph.facebook.com/v21.0',
+      this.fetchImpl,
+      false,
+    );
     const igUserId = encodeURIComponent(auth.igUserId ?? auth.accountId);
     const mediaBody: Record<string, unknown> = { caption: payload.text };
     if (payload.mediaUrls?.[0]) {
@@ -695,6 +808,7 @@ export class InstagramLiveAdapter implements SocialConnectorAdapter {
 
     const createRes = await this.fetchImpl(`${base}/${igUserId}/media`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${auth.accessToken}`,
         'Content-Type': 'application/json',
@@ -713,6 +827,7 @@ export class InstagramLiveAdapter implements SocialConnectorAdapter {
 
     const publishRes = await this.fetchImpl(`${base}/${igUserId}/media_publish`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${auth.accessToken}`,
         'Content-Type': 'application/json',
@@ -745,7 +860,12 @@ export class InstagramLiveAdapter implements SocialConnectorAdapter {
     assertPlatformCharLimit(this.platform, payload.text);
     assertAccessToken(auth);
 
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://graph.facebook.com/v21.0');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://graph.facebook.com/v21.0',
+      this.fetchImpl,
+      false,
+    );
     const igUserId = encodeURIComponent(auth.igUserId ?? auth.accountId);
     const url = payload.isDm
       ? `${base}/${igUserId}/messages`
@@ -756,6 +876,7 @@ export class InstagramLiveAdapter implements SocialConnectorAdapter {
 
     const res = await this.fetchImpl(url, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${auth.accessToken}`,
         'Content-Type': 'application/json',
@@ -784,10 +905,16 @@ export class InstagramLiveAdapter implements SocialConnectorAdapter {
     sinceMs?: number,
   ): Promise<SocialRemoteMessage[]> {
     assertAccessToken(auth);
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://graph.facebook.com/v21.0');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://graph.facebook.com/v21.0',
+      this.fetchImpl,
+      false,
+    );
     const igUserId = encodeURIComponent(auth.igUserId ?? auth.accountId);
     const res = await this.fetchImpl(`${base}/${igUserId}/comments`, {
       method: 'GET',
+      redirect: 'error',
       headers: { Authorization: `Bearer ${auth.accessToken}` },
     });
     if (!res.ok) {
@@ -827,11 +954,17 @@ export class ThreadsLiveAdapter implements SocialConnectorAdapter {
     text: string,
     replyToId?: string,
   ): Promise<{ id: string; rawResponse: Record<string, unknown> }> {
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://graph.threads.net/v1.0');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://graph.threads.net/v1.0',
+      this.fetchImpl,
+      false,
+    );
     const threadsUserId = encodeURIComponent(auth.threadsUserId ?? auth.accountId);
 
     const createRes = await this.fetchImpl(`${base}/${threadsUserId}/threads`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${auth.accessToken}`,
         'Content-Type': 'application/json',
@@ -854,6 +987,7 @@ export class ThreadsLiveAdapter implements SocialConnectorAdapter {
 
     const publishRes = await this.fetchImpl(`${base}/${threadsUserId}/threads_publish`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${auth.accessToken}`,
         'Content-Type': 'application/json',
@@ -924,10 +1058,16 @@ export class ThreadsLiveAdapter implements SocialConnectorAdapter {
     sinceMs?: number,
   ): Promise<SocialRemoteMessage[]> {
     assertAccessToken(auth);
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://graph.threads.net/v1.0');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://graph.threads.net/v1.0',
+      this.fetchImpl,
+      false,
+    );
     const threadsUserId = encodeURIComponent(auth.threadsUserId ?? auth.accountId);
     const res = await this.fetchImpl(`${base}/${threadsUserId}/replies`, {
       method: 'GET',
+      redirect: 'error',
       headers: { Authorization: `Bearer ${auth.accessToken}` },
     });
     if (!res.ok) {
@@ -973,7 +1113,12 @@ export class DiscordLiveAdapter implements SocialConnectorAdapter {
     assertPlatformCharLimit(this.platform, payload.text);
     assertAccessToken(auth);
 
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://discord.com');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://discord.com',
+      this.fetchImpl,
+      false,
+    );
     const channelId = encodeURIComponent(auth.channelId ?? auth.accountId);
     const body: Record<string, unknown> = { content: payload.text };
     if (payload.replyToExternalPostId) {
@@ -982,6 +1127,7 @@ export class DiscordLiveAdapter implements SocialConnectorAdapter {
 
     const res = await this.fetchImpl(`${base}/api/v10/channels/${channelId}/messages`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: this.authHeader(auth),
         'Content-Type': 'application/json',
@@ -1014,10 +1160,16 @@ export class DiscordLiveAdapter implements SocialConnectorAdapter {
     assertPlatformCharLimit(this.platform, payload.text);
     assertAccessToken(auth);
 
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://discord.com');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://discord.com',
+      this.fetchImpl,
+      false,
+    );
     const channelId = encodeURIComponent(payload.threadExternalId);
     const res = await this.fetchImpl(`${base}/api/v10/channels/${channelId}/messages`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: this.authHeader(auth),
         'Content-Type': 'application/json',
@@ -1045,12 +1197,18 @@ export class DiscordLiveAdapter implements SocialConnectorAdapter {
     sinceMs?: number,
   ): Promise<SocialRemoteMessage[]> {
     assertAccessToken(auth);
-    const base = trimBaseUrl(auth.apiBaseUrl, 'https://discord.com');
+    const base = await resolveSafeBaseUrl(
+      auth.apiBaseUrl,
+      'https://discord.com',
+      this.fetchImpl,
+      false,
+    );
     const channelId = encodeURIComponent(auth.channelId ?? auth.accountId);
     const res = await this.fetchImpl(
       `${base}/api/v10/channels/${channelId}/messages?limit=50`,
       {
         method: 'GET',
+        redirect: 'error',
         headers: { Authorization: this.authHeader(auth) },
       },
     );

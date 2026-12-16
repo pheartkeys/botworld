@@ -153,33 +153,70 @@ describe('Editorial Calendar, Post Forks, Unified Inbox & Engagement Auto-Repost
 
     const firstSync = await inbox.syncAllPlatforms('ws-1');
     const secondSync = await inbox.syncAllPlatforms('ws-1');
+    const otherTenantSync = await inbox.syncAllPlatforms('ws-2');
     expect(firstSync).toHaveLength(1);
     expect(firstSync[0]?.linkedOpportunityId).toBe('opp-1');
     expect(secondSync).toHaveLength(0); // idempotent dedup
+    expect(otherTenantSync).toHaveLength(0); // drained from DEFAULT_SANDBOX_BUCKET, zero cross-tenant leak
     expect(crm.upsertLeadFromInbound).toHaveBeenCalledOnce();
 
-    // Mail reply ingestion helper (compatible with MailTransportRegistry)
+    // Mail reply ingestion helper (compatible with MailTransportRegistry seam: threadId, inReplyTo, toEmail)
     await inbox.ingestMailReply({
       workspaceId: 'ws-1',
       provider: 'resend',
       externalMessageId: 'mail-msg-1',
+      inReplyTo: 'email-thr-42',
       fromEmail: 'buyer@acme.example',
+      toEmail: 'ops@botworld.test',
       subject: 'Re: Benchmark SOP',
       body: 'Let us schedule a demo.',
       receivedAtMs: 5_000,
+    });
+    await inbox.ingestMailReply({
+      workspaceId: 'ws-1',
+      provider: 'postmark',
+      externalMessageId: 'mail-msg-2',
+      threadId: 'pm-thr-99',
+      fromEmail: 'cto@acme.example',
+      toEmail: 'ops@botworld.test',
+      subject: 'Re: Pricing',
+      body: 'Send invoice details.',
+      receivedAtMs: 6_000,
     });
     // Re-ingesting identical mail reply is idempotent
     await inbox.ingestMailReply({
       workspaceId: 'ws-1',
       provider: 'resend',
       externalMessageId: 'mail-msg-1',
+      inReplyTo: 'email-thr-42',
       fromEmail: 'buyer@acme.example',
+      toEmail: 'ops@botworld.test',
       subject: 'Re: Benchmark SOP',
       body: 'Let us schedule a demo.',
       receivedAtMs: 5_000,
     });
-    expect(crm.upsertLeadFromInbound).toHaveBeenCalledTimes(2);
-    expect(inbox.listMailReplies('ws-1')).toHaveLength(1);
+    expect(crm.upsertLeadFromInbound).toHaveBeenCalledTimes(3);
+    const mailReplies = inbox.listMailReplies('ws-1');
+    expect(mailReplies).toHaveLength(2);
+    expect(mailReplies[0]?.threadExternalId).toBe('email-thr-42');
+    expect(mailReplies[1]?.threadExternalId).toBe('pm-thr-99');
+
+    // Mismatched auth.workspaceId on registerConnection must be rejected
+    const calendar = new SocialCalendarService({ registry, gatekeeper });
+    expect(() =>
+      calendar.registerConnection('ws-1', 'x', {
+        mode: 'SANDBOX',
+        auth: { platform: 'x', accountId: 'acc', accessToken: 'tok', workspaceId: 'ws-other' },
+      }),
+    ).toThrow(/does not match workspace/);
+    expect(() =>
+      inbox.registerConnection('ws-1', {
+        platform: 'x',
+        accountId: 'acc',
+        accessToken: 'tok',
+        workspaceId: 'ws-other',
+      }),
+    ).toThrow(/does not match workspace/);
   });
 
   it('exposes_authenticated_social_routes_with_tenant_isolation', async () => {

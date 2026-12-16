@@ -16,8 +16,10 @@ import type { PlazaShardRouter } from '../presence/shard-router.js';
 export type FederationErrorCode =
   | 'INVALID_FEDERATION_SIGNATURE'
   | 'REPLAYED_PASSPORT_NONCE'
+  | 'REPLAYED_MANIFEST'
   | 'PASSPORT_EXPIRED'
   | 'TARGET_CITY_MISMATCH'
+  | 'WORKSPACE_MISMATCH'
   | 'INVALID_FEDERATION_PAYLOAD';
 
 export class FederationError extends Error {
@@ -123,12 +125,19 @@ function timingSafeEqualString(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function timingSafeEqualSecret(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
 /**
  * Inter-City MCP Federation Gateway implementing HMAC-SHA256 signing and verification
- * for `OccupantPassport@1.0` and `DeliverableManifest@1.0` with replay protection.
+ * for `OccupantPassport@1.0` and `DeliverableManifest@1.0` with atomic replay protection.
  */
 export class FederationGateway {
   private readonly seenNonces = new Map<string, number>();
+  private readonly inFlightNonces = new Set<string>();
   private readonly importedLineageByDeliverableId = new Map<
     string,
     ImportedManifestLineage
@@ -140,16 +149,32 @@ export class FederationGateway {
     sourceCityId: string | undefined,
     explicitSecret?: string,
   ): string {
-    const peerSecret = sourceCityId
+    const hasPeerEntry =
+      sourceCityId !== undefined &&
+      Object.hasOwn(this.deps.trustedPeerSecrets, sourceCityId);
+    const rawPeerSecret = hasPeerEntry
       ? this.deps.trustedPeerSecrets[sourceCityId]
       : undefined;
+    const peerSecret =
+      typeof rawPeerSecret === 'string' && rawPeerSecret.length > 0
+        ? rawPeerSecret
+        : undefined;
 
     if (explicitSecret !== undefined) {
-      if (peerSecret !== undefined && explicitSecret !== peerSecret) {
+      if (hasPeerEntry) {
+        if (!peerSecret || !timingSafeEqualSecret(explicitSecret, peerSecret)) {
+          throw new FederationError(
+            'INVALID_FEDERATION_SIGNATURE',
+            403,
+            `Provided secret does not match trusted secret for peer city "${sourceCityId}"`,
+          );
+        }
+      }
+      if (!explicitSecret || explicitSecret.trim().length === 0) {
         throw new FederationError(
           'INVALID_FEDERATION_SIGNATURE',
           403,
-          `Provided secret does not match trusted secret for peer city "${sourceCityId}"`,
+          'Federation signing secret must be non-empty',
         );
       }
       return explicitSecret;
@@ -164,6 +189,52 @@ export class FederationGateway {
     }
 
     return peerSecret;
+  }
+
+  private async runWithNonceReplayGuard<T>(
+    params: {
+      sourceCityId: string;
+      nonce: string;
+      expiresAtMs: number;
+      nowMs: number;
+      replayCode: 'REPLAYED_PASSPORT_NONCE' | 'REPLAYED_MANIFEST';
+      replayMessage: string;
+      tx?: DbClient;
+    },
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const fullKey = `${params.sourceCityId}::${params.nonce}`;
+    if (this.seenNonces.has(fullKey) || this.inFlightNonces.has(fullKey)) {
+      throw new FederationError(params.replayCode, 409, params.replayMessage);
+    }
+
+    this.inFlightNonces.add(fullKey);
+    try {
+      if (this.deps.nonceRepo) {
+        const accepted = await this.deps.nonceRepo.tryConsumeNonce(
+          {
+            sourceCityId: params.sourceCityId,
+            nonce: params.nonce,
+            expiresAtMs: params.expiresAtMs,
+            nowMs: params.nowMs,
+          },
+          params.tx,
+        );
+        if (!accepted) {
+          throw new FederationError(
+            params.replayCode,
+            409,
+            params.replayMessage,
+          );
+        }
+      }
+
+      const result = await fn();
+      this.seenNonces.set(fullKey, params.expiresAtMs);
+      return result;
+    } finally {
+      this.inFlightNonces.delete(fullKey);
+    }
   }
 
   /**
@@ -184,7 +255,7 @@ export class FederationGateway {
   }
 
   /**
-   * Verifies signature (`timingSafeEqual`), expiry, and nonce uniqueness of an incoming
+   * Verifies signature (`timingSafeEqual`), expiry, and atomic nonce uniqueness of an incoming
    * `OccupantPassport@1.0`, admitting the citizen into `PlazaShardRouter` as `VISITING_VISA_BOT`.
    */
   async verifyAndAdmitPassport(
@@ -232,57 +303,40 @@ export class FederationGateway {
       );
     }
 
-    const nonceKey = `${data.sourceCityId}::${data.nonce}`;
-    if (this.seenNonces.has(nonceKey)) {
-      throw new FederationError(
-        'REPLAYED_PASSPORT_NONCE',
-        409,
-        `Replayed federation passport nonce "${data.nonce}" from city "${data.sourceCityId}"`,
-      );
-    }
-
-    if (this.deps.nonceRepo) {
-      const accepted = await this.deps.nonceRepo.tryConsumeNonce(
-        {
-          sourceCityId: data.sourceCityId,
-          nonce: data.nonce,
-          expiresAtMs: data.expiresAtMs,
-          nowMs,
-        },
-        options.tx,
-      );
-      if (!accepted) {
-        throw new FederationError(
-          'REPLAYED_PASSPORT_NONCE',
-          409,
-          `Replayed federation passport nonce "${data.nonce}" from city "${data.sourceCityId}"`,
-        );
-      }
-    }
-
-    this.seenNonces.set(nonceKey, data.expiresAtMs);
-
-    const joined = this.deps.shardRouter.joinPlaza(
+    return this.runWithNonceReplayGuard(
       {
-        occupantId: data.occupantId,
-        displayName: data.displayName,
-        kind: 'VISITING_VISA_BOT',
-        x: 0,
-        y: 0,
-        z: 0,
-        rotY: 0,
-        ...(data.avatar ? { avatar: data.avatar } : {}),
+        sourceCityId: data.sourceCityId,
+        nonce: data.nonce,
+        expiresAtMs: data.expiresAtMs,
+        nowMs,
+        replayCode: 'REPLAYED_PASSPORT_NONCE',
+        replayMessage: `Replayed federation passport nonce "${data.nonce}" from city "${data.sourceCityId}"`,
+        tx: options.tx,
       },
-      options.preferredShardId,
-    );
+      async () => {
+        const joined = this.deps.shardRouter.joinPlaza(
+          {
+            occupantId: data.occupantId,
+            displayName: data.displayName,
+            kind: 'VISITING_VISA_BOT',
+            x: 0,
+            y: 0,
+            z: 0,
+            rotY: 0,
+            ...(data.avatar ? { avatar: data.avatar } : {}),
+          },
+          options.preferredShardId,
+        );
 
-    return {
-      admittedShardId: joined.shardId,
-      occupantKind: 'VISITING_VISA_BOT',
-      occupantId: data.occupantId,
-      sourceCityId: data.sourceCityId,
-      scopes: [...data.scopes],
-    };
+        return {
+          admittedShardId: joined.shardId,
+          occupantKind: 'VISITING_VISA_BOT',
+          occupantId: data.occupantId,
+          sourceCityId: data.sourceCityId,
+          scopes: [...data.scopes],
+        };
+      },
+    );
   }
 
   /**
@@ -317,8 +371,9 @@ export class FederationGateway {
   }
 
   /**
-   * Verifies a signed `DeliverableManifest@1.0` via `timingSafeEqual` and spawns the
-   * deliverable inside `targetWorkspaceId` while recording imported custody lineage.
+   * Verifies a signed `DeliverableManifest@1.0` via `timingSafeEqual`, enforces atomic
+   * manifest replay protection (`manifest:${signature}`), and spawns the deliverable inside
+   * `targetWorkspaceId` while recording imported custody lineage.
    */
   async importDeliverableManifest(
     tx: DbClient,
@@ -328,13 +383,15 @@ export class FederationGateway {
     nowMs: number = Date.now(),
     options: { actorOccupantId?: string } = {},
   ): Promise<DeliverableRecord> {
-    if (!targetWorkspaceId || targetWorkspaceId.trim().length === 0) {
+    const cleanTargetWs = targetWorkspaceId?.trim();
+    if (!cleanTargetWs) {
       throw new FederationError(
         'INVALID_FEDERATION_PAYLOAD',
         400,
         'targetWorkspaceId must be non-empty when importing DeliverableManifest@1.0',
       );
     }
+
     const parsed = DeliverableManifestV1Schema.safeParse(manifest);
     if (!parsed.success) {
       const sigIssue = parsed.error.issues.some((i) => i.path.includes('signature'));
@@ -358,26 +415,49 @@ export class FederationGateway {
       );
     }
 
+    const sourceCity = data.sourceCityId ?? 'unknown';
+    const manifestNonce = `manifest:${signature}`;
     const lastCustodian = data.custodyEvents.at(-1)?.occupantId;
     const actorOccupantId =
       options.actorOccupantId?.trim() || lastCustodian || 'federation-gateway';
 
-    const spawned = await this.deps.lifecycle.spawnDeliverable(tx, {
-      code: data.deliverable.code,
-      title: data.deliverable.title,
-      actorOccupantId,
-      nowMs,
-    });
+    return this.runWithNonceReplayGuard(
+      {
+        sourceCityId: sourceCity,
+        nonce: manifestNonce,
+        expiresAtMs: nowMs + 365 * 24 * 60 * 60 * 1000,
+        nowMs,
+        replayCode: 'REPLAYED_MANIFEST',
+        replayMessage: `Replayed DeliverableManifest@1.0 signature from city "${sourceCity}"`,
+        tx,
+      },
+      async () => {
+        const spawned = await this.deps.lifecycle.spawnDeliverable(tx, {
+          code: data.deliverable.code,
+          title: data.deliverable.title,
+          actorOccupantId,
+          nowMs,
+        });
 
-    this.importedLineageByDeliverableId.set(spawned.id, {
-      ...(data.sourceCityId ? { sourceCityId: data.sourceCityId } : {}),
-      sourceDeliverableId: data.deliverable.id,
-      sourceStage: data.deliverable.stage,
-      custodyEvents: data.custodyEvents,
-      importedAtMs: nowMs,
-    });
+        if (spawned.workspaceId && spawned.workspaceId !== cleanTargetWs) {
+          throw new FederationError(
+            'WORKSPACE_MISMATCH',
+            403,
+            `Imported deliverable workspaceId "${spawned.workspaceId}" does not match targetWorkspaceId "${cleanTargetWs}"`,
+          );
+        }
 
-    return spawned;
+        this.importedLineageByDeliverableId.set(spawned.id, {
+          ...(data.sourceCityId ? { sourceCityId: data.sourceCityId } : {}),
+          sourceDeliverableId: data.deliverable.id,
+          sourceStage: data.deliverable.stage,
+          custodyEvents: data.custodyEvents,
+          importedAtMs: nowMs,
+        });
+
+        return spawned;
+      },
+    );
   }
 
   getImportedManifestLineage(

@@ -14,6 +14,9 @@ function normalizeHtu(rawUrl: string): string {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error(`Unsupported DPoP htu URL protocol: ${parsed.protocol}`);
   }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error('DPoP htu URL must not contain embedded userinfo credentials');
+  }
   parsed.search = '';
   parsed.hash = '';
   return parsed.toString();

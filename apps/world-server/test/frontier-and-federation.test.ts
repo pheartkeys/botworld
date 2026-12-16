@@ -1,5 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { CivicChunksRepo, createDbPool, runMigrations, withPublicCivicContext } from '@botworld/db';
+import {
+  CivicChunksRepo,
+  createDbPool,
+  type DbClient,
+  runMigrations,
+  withPublicCivicContext,
+} from '@botworld/db';
 import { DeliverableLifecycleService } from '../src/deliverables/lifecycle-service.js';
 import { PlazaShardRouter } from '../src/presence/shard-router.js';
 import { FrontierExpansionService } from '../src/federation/frontier-expansion.js';
@@ -184,6 +190,226 @@ describe('Frontier Chunk Annexation & Inter-City MCP Federation', () => {
     );
     expect(imported.code).toBe('DLV-FED-77');
     expect(importLifecycle.spawnDeliverable).toHaveBeenCalledOnce();
+
+    // Replaying the exact same signed DeliverableManifest@1.0 must fail with 409 REPLAYED_MANIFEST
+    await expect(
+      importGateway.importDeliverableManifest(
+        {} as never,
+        manifest,
+        'ws-alpha',
+        'shared-fed-secret-beta',
+        23_000,
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'REPLAYED_MANIFEST',
+    });
+
+    // Mismatched spawned.workspaceId must fail with 403 WORKSPACE_MISMATCH
+    const mismatchedManifest = gateway.exportDeliverableManifest(
+      {
+        id: 'dlv-fed-mismatch',
+        workspaceId: 'ws-beta',
+        code: 'DLV-FED-MISMATCH',
+        title: 'Mismatch Test',
+        stage: 'BRIEFED',
+        stageEnteredAtMs: 15_000,
+        createdAtMs: 10_000,
+      },
+      [],
+      'shared-fed-secret-beta',
+      { sourceCityId: 'city-beta' },
+    );
+    const mismatchGateway = new FederationGateway({
+      cityId: 'city-alpha',
+      trustedPeerSecrets: { 'city-beta': 'shared-fed-secret-beta' },
+      shardRouter,
+      lifecycle: {
+        spawnDeliverable: vi.fn().mockResolvedValue({
+          id: 'dlv-wrong',
+          workspaceId: 'ws-wrong',
+          code: 'DLV-FED-MISMATCH',
+          title: 'Mismatch Test',
+          stage: 'BRIEFED',
+          stageEnteredAtMs: 22_000,
+          createdAtMs: 22_000,
+        }),
+      } as unknown as DeliverableLifecycleService,
+    });
+    await expect(
+      mismatchGateway.importDeliverableManifest(
+        {} as never,
+        mismatchedManifest,
+        'ws-alpha',
+        'shared-fed-secret-beta',
+        22_000,
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'WORKSPACE_MISMATCH',
+    });
+  });
+
+  it('guards_prototype_property_sourceCityId_and_blocks_concurrent_in_flight_passport_and_manifest_replays', async () => {
+    const shardRouter = new PlazaShardRouter();
+    let resolveDelayedConsume!: (val: boolean) => void;
+    const delayedNonceRepo = {
+      tryConsumeNonce: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveDelayedConsume = resolve;
+          }),
+      ),
+    };
+
+    const gateway = new FederationGateway({
+      cityId: 'city-alpha',
+      trustedPeerSecrets: { 'city-beta': 'shared-fed-secret-beta' },
+      shardRouter,
+      lifecycle: {
+        spawnDeliverable: vi.fn().mockResolvedValue({
+          id: 'dlv-conc-1',
+          workspaceId: 'ws-alpha',
+          code: 'DLV-CONC-1',
+          title: 'Concurrent Manifest',
+          stage: 'BRIEFED',
+          stageEnteredAtMs: 10_000,
+          createdAtMs: 10_000,
+        }),
+      } as unknown as DeliverableLifecycleService,
+      nonceRepo: delayedNonceRepo,
+    });
+
+    // Prototype property sourceCityId ("toString" / "__proto__") must fail cleanly with 403, not 500 TypeError
+    const protoPassport = gateway.signOccupantPassport(
+      {
+        schema: 'OccupantPassport@1.0',
+        sourceCityId: 'toString',
+        targetCityId: 'city-alpha',
+        occupantId: 'bot-proto',
+        displayName: 'Proto Bot',
+        nonce: 'nonce-proto-1',
+        issuedAtMs: 1_000,
+        expiresAtMs: 50_000,
+        scopes: ['crosswalk:public'],
+      },
+      'shared-fed-secret-beta',
+    );
+    await expect(
+      gateway.verifyAndAdmitPassport(protoPassport, undefined, 5_000),
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'INVALID_FEDERATION_SIGNATURE',
+    });
+
+    // Concurrent in-flight passport replay: 2nd concurrent call is rejected immediately before 1st awaits resolution
+    const validPassport = gateway.signOccupantPassport(
+      {
+        schema: 'OccupantPassport@1.0',
+        sourceCityId: 'city-beta',
+        targetCityId: 'city-alpha',
+        occupantId: 'bot-conc-1',
+        displayName: 'Concurrent Scout',
+        nonce: 'nonce-conc-1',
+        issuedAtMs: 1_000,
+        expiresAtMs: 50_000,
+        scopes: ['crosswalk:public'],
+      },
+      'shared-fed-secret-beta',
+    );
+
+    const pFirst = gateway.verifyAndAdmitPassport(
+      validPassport,
+      'shared-fed-secret-beta',
+      5_000,
+    );
+    const pSecond = gateway.verifyAndAdmitPassport(
+      validPassport,
+      'shared-fed-secret-beta',
+      5_000,
+    );
+
+    await expect(pSecond).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'REPLAYED_PASSPORT_NONCE',
+    });
+    resolveDelayedConsume(true);
+    await expect(pFirst).resolves.toMatchObject({
+      occupantKind: 'VISITING_VISA_BOT',
+      occupantId: 'bot-conc-1',
+    });
+
+    // Concurrent in-flight manifest replay
+    const manifest = gateway.exportDeliverableManifest(
+      {
+        id: 'dlv-conc-1',
+        workspaceId: 'ws-beta',
+        code: 'DLV-CONC-1',
+        title: 'Concurrent Manifest',
+        stage: 'IN_TRANSIT_OR_LIVE',
+        stageEnteredAtMs: 9_000,
+        createdAtMs: 8_000,
+      },
+      [],
+      'shared-fed-secret-beta',
+      { sourceCityId: 'city-beta' },
+    );
+
+    const mFirst = gateway.importDeliverableManifest(
+      {} as never,
+      manifest,
+      'ws-alpha',
+      'shared-fed-secret-beta',
+      10_000,
+    );
+    const mSecond = gateway.importDeliverableManifest(
+      {} as never,
+      manifest,
+      'ws-alpha',
+      'shared-fed-secret-beta',
+      10_000,
+    );
+    await expect(mSecond).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'REPLAYED_MANIFEST',
+    });
+    resolveDelayedConsume(true);
+    await expect(mFirst).resolves.toMatchObject({ code: 'DLV-CONC-1' });
+  });
+
+  it('acquires_advisory_transaction_lock_before_listing_chunks_in_annexNextFrontierChunk', async () => {
+    const frontier = new FrontierExpansionService();
+    const queries: string[] = [];
+    const mockTx = {
+      query: vi.fn(async (sql: string) => {
+        queries.push(sql.trim());
+        if (sql.includes('FROM world_chunks')) {
+          return { rows: [], rowCount: 0 };
+        }
+        return {
+          rows: [
+            {
+              chunk_x: 0,
+              chunk_z: 0,
+              zone: 'FRONTIER_RESERVE',
+              owner_workspace_id: 'ws-lock',
+              label: 'Frontier (0, 0)',
+              metadata_json: { annexed: true },
+              updated_at_ms: 1_000,
+            },
+          ],
+          rowCount: 1,
+        };
+      }),
+    };
+
+    await frontier.annexNextFrontierChunk(mockTx as never, {
+      ownerWorkspaceId: 'ws-lock',
+      nowMs: 1_000,
+    });
+
+    expect(queries[0]).toContain('pg_advisory_xact_lock(7042001)');
+    expect(queries[1]).toContain('FROM world_chunks');
   });
 
   it('enforces_canonical_json_key_order_invariance_and_db_nonce_repo_replay_guard', async () => {
@@ -308,11 +534,33 @@ describe('Frontier Chunk Annexation & Inter-City MCP Federation', () => {
     });
 
     const frontierExpansion = new FrontierExpansionService();
+    const routeNonceRepo = {
+      tryConsumeNonce: vi.fn(
+        async (
+          _input: {
+            sourceCityId: string;
+            nonce: string;
+            expiresAtMs: number;
+            nowMs: number;
+          },
+          tx?: DbClient,
+        ) => {
+          // Verify route ran inside withTenantContext tx (app.current_workspace_id set)
+          expect(tx).toBeDefined();
+          const res = await tx!.query<{ ws: string }>(
+            `SELECT current_setting('app.current_workspace_id', true) AS ws`,
+          );
+          expect(res.rows[0]?.ws).toBe('22222222-2222-4222-8222-222222222222');
+          return true;
+        },
+      ),
+    };
     const federationGateway = new FederationGateway({
       cityId: 'city-alpha',
       trustedPeerSecrets: { 'city-beta': 'shared-fed-secret-beta' },
       shardRouter: app.world.shardRouter,
       lifecycle: app.world.deliverableLifecycle,
+      nonceRepo: routeNonceRepo,
     });
 
     await registerFederationRoutes(app, {
@@ -421,6 +669,16 @@ describe('Frontier Chunk Annexation & Inter-City MCP Federation', () => {
     });
     expect(importRes.statusCode).toBe(201);
     expect(importRes.json().deliverable.code).toBe('DLV-ROUTE-9');
+
+    const replayManifestRes = await app.inject({
+      method: 'POST',
+      url: '/api/federation/deliverables/import',
+      headers: { authorization: `Bearer ${token}` },
+      payload: manifest,
+    });
+    expect(replayManifestRes.statusCode).toBe(409);
+    expect(replayManifestRes.json().code).toBe('REPLAYED_MANIFEST');
+    expect(routeNonceRepo.tryConsumeNonce).toHaveBeenCalledTimes(2);
 
     await app.close();
   });

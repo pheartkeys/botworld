@@ -166,11 +166,21 @@ export async function registerFederationRoutes(
       });
     }
 
+    await deps.ensureDbMigrated();
     try {
-      const admitted = await deps.federationGateway.verifyAndAdmitPassport(
-        parsed.data,
-        undefined,
-        nowMs(),
+      const admitted = await withTenantContext(
+        deps.dbPool,
+        {
+          workspaceId: principal.workspaceId,
+          occupantId: principal.occupantId,
+        },
+        (tx) =>
+          deps.federationGateway.verifyAndAdmitPassport(
+            parsed.data,
+            undefined,
+            nowMs(),
+            { tx },
+          ),
       );
       return reply.code(200).send(admitted);
     } catch (err) {

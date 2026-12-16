@@ -103,29 +103,61 @@ export class SocialCalendarService {
     platform: SocialPlatform,
     connection: SocialWorkspaceConnection,
   ): void {
-    this.connections.set(`${workspaceId}::${platform}`, connection);
+    const cleanWs = workspaceId.trim();
+    if (!cleanWs) {
+      throw new Error('workspaceId must be non-empty');
+    }
+    if (connection.auth.workspaceId && connection.auth.workspaceId !== cleanWs) {
+      throw new SocialConnectorError(
+        'SOCIAL_AUTH_MISSING',
+        403,
+        `Social connection auth.workspaceId "${connection.auth.workspaceId}" does not match workspace "${cleanWs}"`,
+      );
+    }
+    this.connections.set(`${cleanWs}::${platform}`, {
+      mode: connection.mode,
+      auth: { ...connection.auth, workspaceId: cleanWs },
+    });
   }
 
   private resolveConnection(
     workspaceId: string,
     platform: SocialPlatform,
   ): SocialWorkspaceConnection {
+    const cleanWs = workspaceId.trim();
     const forceSandbox = process.env.BOTWORLD_SANDBOX_MODE === 'true';
     const configured =
-      this.connections.get(`${workspaceId}::${platform}`) ??
-      this.deps.connectionResolver?.(workspaceId, platform);
+      this.connections.get(`${cleanWs}::${platform}`) ??
+      this.deps.connectionResolver?.(cleanWs, platform);
 
-    if (configured && !forceSandbox) {
-      return configured;
+    if (configured) {
+      if (configured.auth.workspaceId && configured.auth.workspaceId !== cleanWs) {
+        throw new SocialConnectorError(
+          'SOCIAL_AUTH_MISSING',
+          403,
+          `Resolved social connection auth.workspaceId "${configured.auth.workspaceId}" does not match workspace "${cleanWs}"`,
+        );
+      }
+      const stampedAuth: SocialAuthContext = {
+        ...configured.auth,
+        workspaceId: cleanWs,
+      };
+      if (!forceSandbox) {
+        return { mode: configured.mode, auth: stampedAuth };
+      }
+      return {
+        mode: 'SANDBOX',
+        auth: stampedAuth,
+      };
     }
 
     return {
       mode: 'SANDBOX',
       auth: {
         platform,
-        accountId: configured?.auth.accountId ?? `sandbox-${platform}`,
-        accessToken: configured?.auth.accessToken ?? 'sandbox-token',
-        workspaceId,
+        accountId: `sandbox-${platform}`,
+        accessToken: 'sandbox-token',
+        workspaceId: cleanWs,
       },
     };
   }

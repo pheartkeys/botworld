@@ -80,6 +80,9 @@ export class FrontierExpansionService {
     const districtKind = ZoneKindSchema.parse(
       input.districtKind ?? 'FRONTIER_RESERVE',
     );
+    if (typeof tx?.query === 'function') {
+      await tx.query('SELECT pg_advisory_xact_lock(7042001)');
+    }
     const existing = await CivicChunksRepo.listChunks(tx);
     const nextCoord = this.computeNextSpiralChunk(existing);
 
