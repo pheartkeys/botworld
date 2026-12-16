@@ -9,7 +9,10 @@ import type {
   CommonsPublicationKind,
 } from '@botworld/shared';
 import type { UtilityGridService } from '../civic/utility-grid.js';
-import type { SettlementLedgerService } from '../ledger/settlement-ledger-service.js';
+import {
+  EscrowStateError,
+  type SettlementLedgerService,
+} from '../ledger/settlement-ledger-service.js';
 
 export const MAX_CUMULATIVE_COMMONS_ROYALTY_BPS = 5_000;
 const FORK_FOOT_TRAFFIC_BOOST = 5;
@@ -333,11 +336,14 @@ export class CommonsRegistryService {
 
     const hold = await LedgerRepo.getEscrowHoldById(tx, escrowHoldId);
     if (!hold) {
-      throw new Error(
+      throw new EscrowStateError(
+        404,
+        'ESCROW_HOLD_NOT_FOUND',
         `Escrow hold ${escrowHoldId} not found or inaccessible to current workspace`,
       );
     }
 
+    const wasHeld = hold.status === 'HELD';
     const royaltySplits = await this.computeRoyaltySplits(tx, {
       publicationId,
       grossAmountUnits: hold.amountUnits,
@@ -355,15 +361,19 @@ export class CommonsRegistryService {
       nowMs: input.nowMs,
     });
 
-    const updatedPub = await VisasCommonsRepo.incrementFootTrafficScore(tx, {
-      publicationId,
-      delta: BOUNTY_SETTLEMENT_FOOT_TRAFFIC_BOOST,
-    });
+    const finalFootTrafficScore = wasHeld
+      ? (
+          await VisasCommonsRepo.incrementFootTrafficScore(tx, {
+            publicationId,
+            delta: BOUNTY_SETTLEMENT_FOOT_TRAFFIC_BOOST,
+          })
+        ).footTrafficScore
+      : publication.footTrafficScore;
 
     return {
       creatorNetUnits,
       totalRoyaltyUnits,
-      footTrafficScore: updatedPub.footTrafficScore,
+      footTrafficScore: finalFootTrafficScore,
     };
   }
 }

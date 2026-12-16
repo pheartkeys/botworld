@@ -126,6 +126,15 @@ describe('Open Commons Remix Royalty Registry & City Hall Civic Proposals', () =
       expect(settled.creatorNetUnits).toBe(900); // 90% to wsRemixer
       expect(settled.footTrafficScore).toBeGreaterThan(remixPub.footTrafficScore);
 
+      // Idempotent replay with same idempotencyKey does NOT double-increment footTrafficScore
+      const settledReplay = await commons.settleCommonsBountyEscrow(tx, {
+        escrowHoldId: hold.id,
+        publicationId: remixPub.id,
+        idempotencyKey: 'settle-commons-hire-1',
+        nowMs: 3_100,
+      });
+      expect(settledReplay.footTrafficScore).toBe(settled.footTrafficScore);
+
       const remixerBal = await ledger.getWorkspaceBalance(tx, wsRemixer);
       expect(remixerBal.availableUnits).toBe(900);
     });
@@ -219,6 +228,101 @@ describe('Open Commons Remix Royalty Registry & City Hall Civic Proposals', () =
       },
       secret,
     );
+    const workspaceBotTok = issueAgentSessionToken(
+      {
+        occupantId: 'native-bot-origin',
+        kind: 'WORKSPACE_BOT',
+        workspaceId: wsOrigin,
+      },
+      secret,
+    );
+
+    // Non-human agent tokens cannot mint credits, establish embassies, or issue visas (403 HUMAN_SESSION_REQUIRED)
+    const botMint = await app.inject({
+      method: 'POST',
+      url: '/api/ledger/credits/mint',
+      headers: { authorization: `Bearer ${workspaceBotTok}` },
+      payload: { amountUnits: 500, idempotencyKey: 'bot-mint-blocked' },
+    });
+    expect(botMint.statusCode).toBe(403);
+    expect(botMint.json().code).toBe('HUMAN_SESSION_REQUIRED');
+
+    const botEmbassy = await app.inject({
+      method: 'POST',
+      url: '/api/treaties/embassies',
+      headers: { authorization: `Bearer ${workspaceBotTok}` },
+      payload: {
+        partnerWorkspaceId: wsRemixer,
+        embassyName: 'Bot Embassy Blocked',
+        parcelCoord: { chunkX: 9, chunkZ: 9, parcelCode: 'JV-BOT-BLOCKED' },
+      },
+    });
+    expect(botEmbassy.statusCode).toBe(403);
+    expect(botEmbassy.json().code).toBe('HUMAN_SESSION_REQUIRED');
+
+    const botIssueVisa = await app.inject({
+      method: 'POST',
+      url: '/api/visas',
+      headers: { authorization: `Bearer ${workspaceBotTok}` },
+      payload: {
+        homeWorkspaceId: wsRemixer,
+        botOccupantId: 'rogue-bot',
+        allowedActions: ['embassy.sync_sop'],
+        allowedDeliverableCodes: ['DLV-REST-1'],
+        durationMs: 60_000,
+      },
+    });
+    expect(botIssueVisa.statusCode).toBe(403);
+    expect(botIssueVisa.json().code).toBe('HUMAN_SESSION_REQUIRED');
+
+    // VISITING_VISA_BOT is blocked from host-workspace ledger & Commons mutations (403 VISITING_VISA_HOST_MUTATION_FORBIDDEN)
+    const visaBotEscrow = await app.inject({
+      method: 'POST',
+      url: '/api/ledger/escrow',
+      headers: { authorization: `Bearer ${visitingBotHostTok}` },
+      payload: {
+        payeeWorkspaceId: wsRemixer,
+        amountUnits: 50,
+        idempotencyKey: 'visa-drain-attempt',
+      },
+    });
+    expect(visaBotEscrow.statusCode).toBe(403);
+    expect(visaBotEscrow.json().code).toBe('VISITING_VISA_HOST_MUTATION_FORBIDDEN');
+
+    const visaBotCommons = await app.inject({
+      method: 'POST',
+      url: '/api/commons',
+      headers: { authorization: `Bearer ${visitingBotHostTok}` },
+      payload: {
+        kind: 'BOT_SKILL',
+        slug: 'visa-bot-host-spoof',
+        title: 'Spoofed Host Skill',
+        summary: 'Should be blocked',
+        royaltyBps: 100,
+      },
+    });
+    expect(visaBotCommons.statusCode).toBe(403);
+    expect(visaBotCommons.json().code).toBe('VISITING_VISA_HOST_MUTATION_FORBIDDEN');
+
+    // Malformed UUID route params return 400 INVALID_UUID_PARAM instead of 500
+    const badUuidVote = await app.inject({
+      method: 'POST',
+      url: '/api/civic/proposals/not-a-valid-uuid/vote',
+      headers: { authorization: `Bearer ${humanOriginTok}` },
+      payload: { choice: 'FOR' },
+    });
+    expect(badUuidVote.statusCode).toBe(400);
+    expect(badUuidVote.json().code).toBe('INVALID_UUID_PARAM');
+
+    // Non-existent escrow hold returns 404 ESCROW_HOLD_NOT_FOUND instead of 500
+    const missingEscrow = await app.inject({
+      method: 'POST',
+      url: '/api/ledger/escrow/00000000-0000-4000-8000-000000000000/release',
+      headers: { authorization: `Bearer ${humanOriginTok}` },
+      payload: { idempotencyKey: 'rel-missing' },
+    });
+    expect(missingEscrow.statusCode).toBe(404);
+    expect(missingEscrow.json().code).toBe('ESCROW_HOLD_NOT_FOUND');
 
     const balRes = await app.inject({
       method: 'GET',

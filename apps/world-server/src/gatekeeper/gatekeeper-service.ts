@@ -250,23 +250,56 @@ export class GatekeeperService {
       quotaCap: this.safetyQuotaCap,
     });
 
-    // 1. If a human approvalGrantId was supplied, atomically consume it (single-use + action-bound)
+    // 1. If a human approvalGrantId was supplied, verify workspace + deliverable binding before consuming
     if (input.approvalGrantId !== undefined) {
       const trimmedGrantId = input.approvalGrantId.trim();
       if (trimmedGrantId.length > 0) {
-        const consumed = await GatekeeperRepo.consumeApprovalGrant(tx, {
-          approvalGrantId: trimmedGrantId,
-          actionKey,
-          actorOccupantId,
-          deliverableCode: input.deliverableCode,
-          consumedAtMs: input.nowMs,
-        });
-        if (consumed) {
-          return {
-            authorized: true,
-            mode: 'HUMAN_GRANT',
-            grantId: trimmedGrantId,
-          };
+        const candidateRes = await tx.query<{
+          id: string;
+          workspace_id: string;
+          deliverable_code: string | null;
+        }>(
+          `
+            SELECT id, workspace_id, deliverable_code
+            FROM approval_requests
+            WHERE approval_grant_id = $1
+              AND action_key = $2
+              AND status = 'APPROVED'
+              AND consumed_at_ms IS NULL
+            LIMIT 1
+          `,
+          [trimmedGrantId, actionKey],
+        );
+        const candidate = candidateRes.rows[0];
+        const deliverableMatches =
+          candidate !== undefined &&
+          (!candidate.deliverable_code ||
+            candidate.deliverable_code === input.deliverableCode);
+
+        if (
+          candidate &&
+          candidate.workspace_id === workspaceId &&
+          deliverableMatches
+        ) {
+          const consumed = await GatekeeperRepo.consumeApprovalGrant(tx, {
+            approvalGrantId: trimmedGrantId,
+            actionKey,
+            actorOccupantId,
+            deliverableCode: input.deliverableCode,
+            consumedAtMs: input.nowMs,
+          });
+          if (
+            consumed &&
+            consumed.workspaceId === workspaceId &&
+            (!consumed.deliverableCode ||
+              consumed.deliverableCode === input.deliverableCode)
+          ) {
+            return {
+              authorized: true,
+              mode: 'HUMAN_GRANT',
+              grantId: trimmedGrantId,
+            };
+          }
         }
       }
       return this.createPendingRequestAndThrow403(
@@ -442,46 +475,68 @@ export class GatekeeperService {
       );
     }
 
-    if (input.decision === 'APPROVE') {
-      const approvalGrantId = mintApprovalGrant(
-        {
-          approvalId: existing.id,
-          occupantId: humanOccupantId,
-          workspaceId: existing.workspaceId,
-          ...(existing.deliverableCode
-            ? { deliverableCode: existing.deliverableCode }
-            : {}),
+    try {
+      if (input.decision === 'APPROVE') {
+        const approvalGrantId = mintApprovalGrant(
+          {
+            approvalId: existing.id,
+            occupantId: humanOccupantId,
+            workspaceId: existing.workspaceId,
+            ...(existing.deliverableCode
+              ? { deliverableCode: existing.deliverableCode }
+              : {}),
+            decidedAtMs: input.nowMs,
+          },
+          this.approvalSigningSecret,
+        );
+
+        await GatekeeperRepo.decideApprovalRequest(tx, {
+          approvalRequestId: existing.id,
+          decision: 'APPROVE',
+          status: 'APPROVED',
+          decidedByHumanId: humanOccupantId,
+          approvalGrantId,
           decidedAtMs: input.nowMs,
-        },
-        this.approvalSigningSecret,
-      );
+        });
+
+        return {
+          status: 'APPROVED',
+          approvalGrantId,
+        };
+      }
 
       await GatekeeperRepo.decideApprovalRequest(tx, {
         approvalRequestId: existing.id,
-        decision: 'APPROVE',
-        status: 'APPROVED',
+        decision: 'REJECT',
+        status: 'REJECTED',
         decidedByHumanId: humanOccupantId,
-        approvalGrantId,
+        approvalGrantId: null,
         decidedAtMs: input.nowMs,
       });
 
       return {
-        status: 'APPROVED',
-        approvalGrantId,
+        status: 'REJECTED',
       };
+    } catch (err) {
+      const latest = await GatekeeperRepo.getApprovalRequest(tx, existing.id);
+      if (latest && latest.status !== 'PENDING') {
+        throw new ApprovalDecisionStateError(
+          409,
+          'APPROVAL_ALREADY_DECIDED',
+          `Approval request ${approvalRequestId} has already been ${latest.status}.`,
+        );
+      }
+      if (
+        err instanceof Error &&
+        err.message.includes('not PENDING')
+      ) {
+        throw new ApprovalDecisionStateError(
+          409,
+          'APPROVAL_ALREADY_DECIDED',
+          `Approval request ${approvalRequestId} is no longer PENDING.`,
+        );
+      }
+      throw err;
     }
-
-    await GatekeeperRepo.decideApprovalRequest(tx, {
-      approvalRequestId: existing.id,
-      decision: 'REJECT',
-      status: 'REJECTED',
-      decidedByHumanId: humanOccupantId,
-      approvalGrantId: null,
-      decidedAtMs: input.nowMs,
-    });
-
-    return {
-      status: 'REJECTED',
-    };
   }
 }

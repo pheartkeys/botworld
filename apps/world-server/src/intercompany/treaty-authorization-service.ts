@@ -9,15 +9,17 @@ import type { GatekeeperService } from '../gatekeeper/gatekeeper-service.js';
 
 export class VisaAuthorizationError extends Error {
   override readonly name = 'VisaAuthorizationError';
-  readonly statusCode = 403 as const;
+  readonly statusCode: number;
   readonly code: string;
 
   constructor(
     message: string,
     code: string = 'VISA_INVALID_OR_SCOPE_DENIED',
+    statusCode: number = 403,
   ) {
     super(message);
     this.code = code;
+    this.statusCode = statusCode;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
@@ -106,6 +108,27 @@ export class TreatyAuthorizationService {
       );
     }
 
+    // Prevent overwriting occupied civic/campus/other-tenant world_chunks
+    const allChunks = await CivicChunksRepo.listChunks(tx);
+    const existingChunk = allChunks.find(
+      (chunk) =>
+        chunk.chunkX === input.parcelCoord.chunkX &&
+        chunk.chunkZ === input.parcelCoord.chunkZ,
+    );
+    if (existingChunk) {
+      const canAnnexOrReuse =
+        existingChunk.zone === 'FRONTIER_RESERVE' ||
+        (existingChunk.zone === 'JOINT_VENTURE_DISTRICT' &&
+          existingChunk.ownerWorkspaceId === hostWorkspaceId);
+      if (!canAnnexOrReuse) {
+        throw new VisaAuthorizationError(
+          `Chunk (${input.parcelCoord.chunkX}, ${input.parcelCoord.chunkZ}) is already occupied by zone ${existingChunk.zone}`,
+          'EMBASSY_CHUNK_OCCUPIED',
+          409,
+        );
+      }
+    }
+
     const treaty = await TreatiesRepo.createJointVentureTreaty(tx, {
       hostWorkspaceId,
       partnerWorkspaceId,
@@ -128,13 +151,25 @@ export class TreatyAuthorizationService {
       updatedAtMs: input.nowMs,
     });
 
-    return TreatiesRepo.allocateEmbassyPlot(tx, {
-      treatyId: treaty.id,
-      chunkX: input.parcelCoord.chunkX,
-      chunkZ: input.parcelCoord.chunkZ,
-      parcelCode,
-      nowMs: input.nowMs,
-    });
+    try {
+      return await TreatiesRepo.allocateEmbassyPlot(tx, {
+        treatyId: treaty.id,
+        chunkX: input.parcelCoord.chunkX,
+        chunkZ: input.parcelCoord.chunkZ,
+        parcelCode,
+        nowMs: input.nowMs,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('parcel_code') || msg.includes('duplicate key')) {
+        throw new VisaAuthorizationError(
+          `Embassy parcelCode "${parcelCode}" is already allocated`,
+          'EMBASSY_PARCEL_OCCUPIED',
+          409,
+        );
+      }
+      throw err;
+    }
   }
 
   async issueVisitingBotWorkVisa(
@@ -178,9 +213,27 @@ export class TreatyAuthorizationService {
     tx: DbClient,
     input: RevokeWorkVisaInput,
   ): Promise<BotWorkVisa> {
+    const visaId = input.visaId.trim();
+    const hostWorkspaceId = input.hostWorkspaceId.trim();
+    const existing = await VisasCommonsRepo.getWorkVisaById(tx, visaId);
+    if (!existing || existing.hostWorkspaceId !== hostWorkspaceId) {
+      throw new VisaAuthorizationError(
+        `Work visa ${visaId} not found or current workspace is not host_workspace_id`,
+        'VISA_NOT_FOUND',
+        404,
+      );
+    }
+    if (existing.status === 'REVOKED') {
+      throw new VisaAuthorizationError(
+        `Work visa ${visaId} has already been revoked`,
+        'VISA_ALREADY_REVOKED',
+        409,
+      );
+    }
+
     return VisasCommonsRepo.revokeWorkVisa(tx, {
-      visaId: input.visaId.trim(),
-      hostWorkspaceId: input.hostWorkspaceId.trim(),
+      visaId,
+      hostWorkspaceId,
       revokedAtMs: input.nowMs,
     });
   }

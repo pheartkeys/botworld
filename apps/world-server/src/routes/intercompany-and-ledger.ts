@@ -32,6 +32,7 @@ import {
   type TreatyAuthorizationService,
 } from '../intercompany/treaty-authorization-service.js';
 import {
+  EscrowStateError,
   InsufficientCreditsError,
   StripeConnectDisabledError,
   UnbalancedJournalError,
@@ -59,6 +60,9 @@ export interface RegisterIntercompanyAndLedgerRoutesDeps {
 type AuthorizedWorkspacePrincipal = AuthenticatedPrincipal & {
   workspaceId: string;
 };
+
+const UUID_PARAM_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const EstablishEmbassyBodySchema = z.object({
   partnerWorkspaceId: z.string().uuid(),
@@ -163,11 +167,27 @@ const CastCivicVoteBodySchema = z.object({
   choice: z.enum(['FOR', 'AGAINST']),
 });
 
+async function requireValidUuidParam(
+  reply: FastifyReply,
+  rawParam: string | undefined,
+  paramName: string,
+): Promise<string | null> {
+  const trimmed = rawParam?.trim() ?? '';
+  if (!UUID_PARAM_RE.test(trimmed)) {
+    await reply.code(400).send({
+      code: 'INVALID_UUID_PARAM',
+      message: `Route parameter "${paramName}" must be a valid UUID.`,
+    });
+    return null;
+  }
+  return trimmed;
+}
+
 async function requireWorkspacePrincipal(
   request: FastifyRequest,
   reply: FastifyReply,
   authConfig: WorldAuthConfig,
-  options?: { requireHuman?: boolean },
+  options?: { requireHuman?: boolean; forbidVisitingVisaBot?: boolean },
 ): Promise<AuthorizedWorkspacePrincipal | null> {
   const auth = await authenticateRequest(request, authConfig);
 
@@ -210,6 +230,15 @@ async function requireWorkspacePrincipal(
     return null;
   }
 
+  if (options?.forbidVisitingVisaBot && principal.kind === 'VISITING_VISA_BOT') {
+    await reply.code(403).send({
+      code: 'VISITING_VISA_HOST_MUTATION_FORBIDDEN',
+      message:
+        'VISITING_VISA_BOT principals cannot execute host-workspace treasury, treaty, visa, or Commons mutations.',
+    });
+    return null;
+  }
+
   if (!principal.workspaceId) {
     await reply.code(403).send({
       code: 'WORKSPACE_SCOPE_REQUIRED',
@@ -241,6 +270,12 @@ function sendRouteError(reply: FastifyReply, err: unknown) {
     });
   }
   if (err instanceof VisaAuthorizationError) {
+    return reply.code(err.statusCode).send({
+      code: err.code,
+      message: err.message,
+    });
+  }
+  if (err instanceof EscrowStateError) {
     return reply.code(err.statusCode).send({
       code: err.code,
       message: err.message,
@@ -326,6 +361,7 @@ export async function registerIntercompanyAndLedgerRoutes(
       request,
       reply,
       deps.authConfig,
+      { requireHuman: true, forbidVisitingVisaBot: true },
     );
     if (!principal) return;
 
@@ -382,6 +418,7 @@ export async function registerIntercompanyAndLedgerRoutes(
       request,
       reply,
       deps.authConfig,
+      { requireHuman: true, forbidVisitingVisaBot: true },
     );
     if (!principal) return;
 
@@ -428,9 +465,16 @@ export async function registerIntercompanyAndLedgerRoutes(
         request,
         reply,
         deps.authConfig,
-        { requireHuman: true },
+        { requireHuman: true, forbidVisitingVisaBot: true },
       );
       if (!principal) return;
+
+      const visaId = await requireValidUuidParam(
+        reply,
+        request.params.visaId,
+        'visaId',
+      );
+      if (!visaId) return;
 
       await ensureReady();
       try {
@@ -440,7 +484,7 @@ export async function registerIntercompanyAndLedgerRoutes(
           (tx) =>
             deps.treaties.revokeWorkVisa(tx, {
               hostWorkspaceId: principal.workspaceId,
-              visaId: request.params.visaId,
+              visaId,
               nowMs: nowMs(),
             }),
         );
@@ -461,6 +505,13 @@ export async function registerIntercompanyAndLedgerRoutes(
       );
       if (!principal) return;
 
+      const visaId = await requireValidUuidParam(
+        reply,
+        request.params.visaId,
+        'visaId',
+      );
+      if (!visaId) return;
+
       const parsed = AuthorizeVisaActionBodySchema.safeParse(request.body ?? {});
       if (!parsed.success) {
         return reply.code(400).send({
@@ -479,7 +530,7 @@ export async function registerIntercompanyAndLedgerRoutes(
           async (tx) => {
             try {
               return await deps.treaties.authorizeVisitingBotAction(tx, {
-                visaId: request.params.visaId,
+                visaId,
                 botOccupantId: principal.occupantId,
                 hostWorkspaceId: principal.workspaceId,
                 actionKey: parsed.data.actionKey,
@@ -548,6 +599,7 @@ export async function registerIntercompanyAndLedgerRoutes(
       request,
       reply,
       deps.authConfig,
+      { forbidVisitingVisaBot: true },
     );
     if (!principal) return;
 
@@ -592,8 +644,16 @@ export async function registerIntercompanyAndLedgerRoutes(
         request,
         reply,
         deps.authConfig,
+        { forbidVisitingVisaBot: true },
       );
       if (!principal) return;
+
+      const publicationId = await requireValidUuidParam(
+        reply,
+        request.params.publicationId,
+        'publicationId',
+      );
+      if (!publicationId) return;
 
       const parsed = ForkCommonsBodySchema.safeParse(request.body ?? {});
       if (!parsed.success) {
@@ -610,7 +670,7 @@ export async function registerIntercompanyAndLedgerRoutes(
           { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
           (tx) =>
             deps.commons.forkCommonsPublication(tx, {
-              sourcePublicationId: request.params.publicationId,
+              sourcePublicationId: publicationId,
               forkerWorkspaceId: principal.workspaceId,
               newSlug: parsed.data.newSlug,
               title: parsed.data.title,
@@ -632,8 +692,16 @@ export async function registerIntercompanyAndLedgerRoutes(
         request,
         reply,
         deps.authConfig,
+        { forbidVisitingVisaBot: true },
       );
       if (!principal) return;
+
+      const publicationId = await requireValidUuidParam(
+        reply,
+        request.params.publicationId,
+        'publicationId',
+      );
+      if (!publicationId) return;
 
       const parsed = SettleCommonsEscrowBodySchema.safeParse(request.body ?? {});
       if (!parsed.success) {
@@ -651,7 +719,7 @@ export async function registerIntercompanyAndLedgerRoutes(
           (tx) =>
             deps.commons.settleCommonsBountyEscrow(tx, {
               escrowHoldId: parsed.data.escrowHoldId,
-              publicationId: request.params.publicationId,
+              publicationId,
               idempotencyKey: parsed.data.idempotencyKey,
               nowMs: nowMs(),
             }),
@@ -688,6 +756,7 @@ export async function registerIntercompanyAndLedgerRoutes(
       request,
       reply,
       deps.authConfig,
+      { requireHuman: true, forbidVisitingVisaBot: true },
     );
     if (!principal) return;
 
@@ -741,6 +810,7 @@ export async function registerIntercompanyAndLedgerRoutes(
       request,
       reply,
       deps.authConfig,
+      { forbidVisitingVisaBot: true },
     );
     if (!principal) return;
 
@@ -786,8 +856,16 @@ export async function registerIntercompanyAndLedgerRoutes(
         request,
         reply,
         deps.authConfig,
+        { forbidVisitingVisaBot: true },
       );
       if (!principal) return;
+
+      const escrowHoldId = await requireValidUuidParam(
+        reply,
+        request.params.escrowHoldId,
+        'escrowHoldId',
+      );
+      if (!escrowHoldId) return;
 
       const parsed = ReleaseEscrowBodySchema.safeParse(request.body ?? {});
       if (!parsed.success) {
@@ -804,7 +882,7 @@ export async function registerIntercompanyAndLedgerRoutes(
           { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
           (tx) =>
             deps.ledger.releaseEscrow(tx, {
-              escrowHoldId: request.params.escrowHoldId,
+              escrowHoldId,
               ...(parsed.data.royaltySplits
                 ? { royaltySplits: parsed.data.royaltySplits }
                 : {}),
@@ -826,8 +904,16 @@ export async function registerIntercompanyAndLedgerRoutes(
         request,
         reply,
         deps.authConfig,
+        { forbidVisitingVisaBot: true },
       );
       if (!principal) return;
+
+      const escrowHoldId = await requireValidUuidParam(
+        reply,
+        request.params.escrowHoldId,
+        'escrowHoldId',
+      );
+      if (!escrowHoldId) return;
 
       const parsed = RefundEscrowBodySchema.safeParse(request.body ?? {});
       if (!parsed.success) {
@@ -844,7 +930,7 @@ export async function registerIntercompanyAndLedgerRoutes(
           { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
           (tx) =>
             deps.ledger.refundEscrow(tx, {
-              escrowHoldId: request.params.escrowHoldId,
+              escrowHoldId,
               idempotencyKey: parsed.data.idempotencyKey,
               nowMs: nowMs(),
             }),
@@ -915,6 +1001,13 @@ export async function registerIntercompanyAndLedgerRoutes(
       );
       if (!principal) return;
 
+      const proposalId = await requireValidUuidParam(
+        reply,
+        request.params.proposalId,
+        'proposalId',
+      );
+      if (!proposalId) return;
+
       const parsed = CastCivicVoteBodySchema.safeParse(request.body ?? {});
       if (!parsed.success) {
         return reply.code(400).send({
@@ -930,7 +1023,7 @@ export async function registerIntercompanyAndLedgerRoutes(
           { workspaceId: principal.workspaceId, occupantId: principal.occupantId },
           (tx) =>
             deps.civicProposals.castVote(tx, {
-              proposalId: request.params.proposalId,
+              proposalId,
               voterOccupantId: principal.occupantId,
               voterKind: principal.kind,
               voterWorkspaceId: principal.workspaceId,

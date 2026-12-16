@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import Fastify from 'fastify';
 import { createDbPool, LedgerRepo, runMigrations, withTenantContext } from '@botworld/db';
 import {
+  EscrowStateError,
   InsufficientCreditsError,
   InvalidWebhookSignatureError,
   SettlementLedgerService,
@@ -99,12 +100,64 @@ describe('Double-Entry SettlementLedgerService & Stripe Connect Day-1 Infrastruc
       ).rejects.toThrow(StripeConnectDisabledError);
 
       // Release 400 escrow with 10% (40 units) Commons remix royalty to wsAuthor
-      await ledger.releaseEscrow(tx, {
+      const firstRelease = await ledger.releaseEscrow(tx, {
         escrowHoldId: hold1.id,
         royaltySplits: [{ beneficiaryWorkspaceId: wsAuthor, amountUnits: 40 }],
         idempotencyKey: 'rel-dlv-700',
         nowMs: 3_000,
       });
+
+      // Exact idempotent replay returns original journal without double-crediting
+      const replayRelease = await ledger.releaseEscrow(tx, {
+        escrowHoldId: hold1.id,
+        royaltySplits: [{ beneficiaryWorkspaceId: wsAuthor, amountUnits: 40 }],
+        idempotencyKey: 'rel-dlv-700',
+        nowMs: 3_050,
+      });
+      expect(replayRelease.journal.id).toBe(firstRelease.journal.id);
+
+      // Replaying releaseEscrow with a different idempotencyKey or refundEscrow on RELEASED hold -> 409
+      await expect(
+        ledger.releaseEscrow(tx, {
+          escrowHoldId: hold1.id,
+          idempotencyKey: 'rel-dlv-700-different-key',
+          nowMs: 3_060,
+        }),
+      ).rejects.toMatchObject({
+        name: 'EscrowStateError',
+        statusCode: 409,
+        code: 'ESCROW_HOLD_CONFLICT',
+      });
+      await expect(
+        ledger.refundEscrow(tx, {
+          escrowHoldId: hold1.id,
+          idempotencyKey: 'refund-on-released',
+          nowMs: 3_070,
+        }),
+      ).rejects.toThrow(EscrowStateError);
+
+      // Reusing identical caller idempotencyKey across mint, hold, and release never collides in ledger_journals
+      await ledger.mintWorkspaceCredits(tx, {
+        workspaceId: wsPayer,
+        amountUnits: 50,
+        idempotencyKey: 'shared-op-key',
+        memo: 'Namespace collision guard mint',
+        nowMs: 3_080,
+      });
+      const sharedHold = await ledger.holdEscrow(tx, {
+        payerWorkspaceId: wsPayer,
+        payeeWorkspaceId: wsPayee,
+        rail: 'WORKSPACE_CREDITS',
+        amountUnits: 50,
+        idempotencyKey: 'shared-op-key',
+        nowMs: 3_085,
+      });
+      const sharedRefund = await ledger.refundEscrow(tx, {
+        escrowHoldId: sharedHold.id,
+        idempotencyKey: 'shared-op-key',
+        nowMs: 3_090,
+      });
+      expect(sharedRefund.hold.status).toBe('REFUNDED');
 
       // Multi-hold out-of-order settlement binds exact escrowHoldId
       const holdA = await ledger.holdEscrow(tx, {
@@ -139,7 +192,7 @@ describe('Double-Entry SettlementLedgerService & Stripe Connect Day-1 Infrastruc
       expect(refundedA.hold.status).toBe('REFUNDED');
 
       const afterRefundBal = await ledger.getWorkspaceBalance(tx, wsPayer);
-      expect(afterRefundBal).toEqual({ availableUnits: 600, heldEscrowUnits: 0 });
+      expect(afterRefundBal).toEqual({ availableUnits: 650, heldEscrowUnits: 0 });
     });
 
     const payeeBal = await withTenantContext(pool, { workspaceId: wsPayee }, (tx) =>
@@ -159,6 +212,7 @@ describe('Double-Entry SettlementLedgerService & Stripe Connect Day-1 Infrastruc
     });
 
     await withTenantContext(pool, { workspaceId: wsPayer }, async (tx) => {
+      const preFiatBal = await enabledLedger.getWorkspaceBalance(tx, wsPayer);
       const fiatHold = await enabledLedger.holdEscrow(tx, {
         payerWorkspaceId: wsPayer,
         payeeWorkspaceId: wsPayee,
@@ -169,7 +223,82 @@ describe('Double-Entry SettlementLedgerService & Stripe Connect Day-1 Infrastruc
       });
       expect(fiatHold.rail).toBe('STRIPE_CONNECT_FIAT');
       expect(fiatHold.externalReferenceId).toMatch(/^pi_sandbox_/);
+
+      // Refunding STRIPE_CONNECT_FIAT burns units back to SYSTEM:SYSTEM_ISSUANCE without minting free payer credits
+      const refundedFiat = await enabledLedger.refundEscrow(tx, {
+        escrowHoldId: fiatHold.id,
+        idempotencyKey: 'fiat-refund-1',
+        nowMs: 4_050,
+      });
+      expect(refundedFiat.hold.status).toBe('REFUNDED');
+      const postFiatBal = await enabledLedger.getWorkspaceBalance(tx, wsPayer);
+      expect(postFiatBal.availableUnits).toBe(preFiatBal.availableUnits);
+      expect(postFiatBal.heldEscrowUnits).toBe(0);
     });
+
+    // Hardened StripeConnectFiatAdapter blocks non-HTTPS, credentials, query/hash, and loopback/private SSRF hosts
+    expect(
+      () =>
+        new StripeConnectFiatAdapter({
+          stripeSecretKey: 'sk_test_cleanroom_adapter',
+          apiBaseUrl: 'http://api.stripe.com/v1',
+        }),
+    ).toThrow(/https:/i);
+    expect(
+      () =>
+        new StripeConnectFiatAdapter({
+          stripeSecretKey: 'sk_test_cleanroom_adapter',
+          apiBaseUrl: 'https://user:pass@api.stripe.com/v1',
+        }),
+    ).toThrow(/userinfo/i);
+    expect(
+      () =>
+        new StripeConnectFiatAdapter({
+          stripeSecretKey: 'sk_test_cleanroom_adapter',
+          apiBaseUrl: 'https://api.stripe.com/v1?leak=1',
+        }),
+    ).toThrow(/query/i);
+    expect(
+      () =>
+        new StripeConnectFiatAdapter({
+          stripeSecretKey: 'sk_test_cleanroom_adapter',
+          apiBaseUrl: 'https://127.0.0.1/v1',
+        }),
+    ).toThrow(/loopback|private/i);
+
+    // Scrubs sk_* / rk_* secrets from upstream error strings & rejects unsafe returnUrl schemes
+    const secretLeakFetch = vi.fn().mockResolvedValue(
+      new Response(
+        'Invalid API Key provided: sk_live_SUPERSECRET1234567890 and rk_test_RESTRICTED987654321',
+        { status: 401 },
+      ),
+    );
+    const scrubbingAdapter = new StripeConnectFiatAdapter({
+      stripeSecretKey: 'sk_live_SUPERSECRET1234567890',
+      fetchImpl: secretLeakFetch as unknown as typeof fetch,
+    });
+    await expect(
+      scrubbingAdapter.createAccountOnboarding({
+        workspaceId: wsPayer,
+        returnUrl: 'javascript:alert(1)',
+      }),
+    ).rejects.toThrow(/http: or https:/i);
+
+    let scrubbedErrMessage = '';
+    try {
+      await scrubbingAdapter.createEscrowHold({
+        payerWorkspaceId: wsPayer,
+        payeeWorkspaceId: wsPayee,
+        amountUnits: 1_000,
+        idempotencyKey: 'scrub-check-1',
+        nowMs: 4_080,
+      });
+    } catch (err) {
+      scrubbedErrMessage = (err as Error).message;
+    }
+    expect(scrubbedErrMessage).toContain('[REDACTED_STRIPE_KEY]');
+    expect(scrubbedErrMessage).not.toContain('sk_live_SUPERSECRET1234567890');
+    expect(scrubbedErrMessage).not.toContain('rk_test_RESTRICTED987654321');
 
     // Verify clean-room HTTP StripeConnectFiatAdapter wiring
     const fetchMock = vi.fn().mockImplementation(async (url: string) => {

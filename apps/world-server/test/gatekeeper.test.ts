@@ -97,6 +97,23 @@ describe('GatekeeperService Tiered 403 & Rolling-24h Capped Autopilot', () => {
       }
       expect(wrongActionErr).toBeInstanceOf(ApprovalRequired403Error);
 
+      // Grant scoped to DLV-501 cannot be consumed when deliverableCode is omitted (undefined)
+      let omittedDeliverableErr: ApprovalRequired403Error | undefined;
+      try {
+        await gatekeeper.authorizeOrThrow(tx, {
+          workspaceId: wsId,
+          actorOccupantId: botId,
+          actionKey: 'Blueprint.PublishPublic',
+          summary: 'Attempt to bypass deliverableCode binding by omitting deliverableCode',
+          approvalGrantId: approved.approvalGrantId,
+          nowMs: 12_300,
+        });
+      } catch (err) {
+        omittedDeliverableErr = err as ApprovalRequired403Error;
+      }
+      expect(omittedDeliverableErr).toBeInstanceOf(ApprovalRequired403Error);
+
+      // Legitimate DLV-501 request still consumes the unburned grant cleanly
       const unlocked = await gatekeeper.authorizeOrThrow(tx, {
         workspaceId: wsId,
         actorOccupantId: botId,

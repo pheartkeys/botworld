@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  CivicChunksRepo,
   createDbPool,
   runMigrations,
   TreatiesRepo,
@@ -36,6 +37,28 @@ describe('Joint Venture Embassies & Host-Gated Visiting Bot Work Visas', () => {
         nowMs: 1_000,
       });
       expect(embassy.zone).toBe('JOINT_VENTURE_DISTRICT');
+
+      // Occupied non-FRONTIER_RESERVE chunk (e.g. CIVIC_TRANSIT_CORE or COMPANY_CAMPUS) cannot be overwritten
+      await CivicChunksRepo.upsertChunk(tx, {
+        chunkX: 0,
+        chunkZ: 0,
+        zone: 'CIVIC_TRANSIT_CORE',
+        label: 'Grand Central Station',
+        updatedAtMs: 1_050,
+      });
+      await expect(
+        service.establishJointVentureEmbassy(tx, {
+          hostWorkspaceId: wsHost,
+          partnerWorkspaceId: wsHome,
+          embassyName: 'Illegal Grand Central Overwrite',
+          parcelCoord: { chunkX: 0, chunkZ: 0, parcelCode: 'JV-PLOT-ILLEGAL' },
+          nowMs: 1_100,
+        }),
+      ).rejects.toMatchObject({
+        name: 'VisaAuthorizationError',
+        statusCode: 409,
+        code: 'EMBASSY_CHUNK_OCCUPIED',
+      });
 
       const visa = await service.issueVisitingBotWorkVisa(tx, {
         treatyId: embassy.treatyId,

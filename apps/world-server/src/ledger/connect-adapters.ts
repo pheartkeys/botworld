@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import net from 'node:net';
 
 export interface ConnectAccountOnboardingParams {
   workspaceId: string;
@@ -183,8 +184,142 @@ export interface StripeConnectFiatAdapterOptions {
   stripeSecretKey: string;
   apiBaseUrl?: string;
   defaultCurrency?: string;
-  resolveConnectedAccountId?: (workspaceId: string) => Promise<string | null> | string | null;
+  resolveConnectedAccountId?: (
+    workspaceId: string,
+  ) => Promise<string | null> | string | null;
   fetchImpl?: typeof fetch;
+}
+
+function isLoopbackOrPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number(p));
+  if (
+    parts.length !== 4 ||
+    parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
+  ) {
+    return true;
+  }
+  const [a, b] = parts as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isLoopbackOrPrivateHost(rawHostname: string): boolean {
+  const host = rawHostname.replace(/^\[|\]$/g, '').trim().toLowerCase();
+  if (!host) {
+    return true;
+  }
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+
+  const ipKind = net.isIP(host);
+  if (ipKind === 4) {
+    return isLoopbackOrPrivateIpv4(host);
+  }
+  if (ipKind === 6) {
+    if (host === '::' || host === '::1') return true;
+    if (host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) {
+      return true;
+    }
+    if (host.startsWith('fc') || host.startsWith('fd')) {
+      return true;
+    }
+    const v4MappedPrefix = '::ffff:';
+    if (host.startsWith(v4MappedPrefix)) {
+      const suffix = host.slice(v4MappedPrefix.length);
+      if (net.isIP(suffix) === 4) {
+        return isLoopbackOrPrivateIpv4(suffix);
+      }
+      // Hex form e.g. ::ffff:7f00:1
+      const hexGroups = suffix.split(':');
+      if (hexGroups.length === 2) {
+        const hi = Number.parseInt(hexGroups[0]!, 16);
+        const lo = Number.parseInt(hexGroups[1]!, 16);
+        if (Number.isFinite(hi) && Number.isFinite(lo)) {
+          const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+          return isLoopbackOrPrivateIpv4(dotted);
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateStripeApiBaseUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('StripeConnectFiatAdapter apiBaseUrl must be a valid URL');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('StripeConnectFiatAdapter apiBaseUrl must use https:');
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error(
+      'StripeConnectFiatAdapter apiBaseUrl must not contain userinfo credentials',
+    );
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new Error(
+      'StripeConnectFiatAdapter apiBaseUrl must not contain query parameters or hash fragments',
+    );
+  }
+  if (isLoopbackOrPrivateHost(parsed.hostname)) {
+    throw new Error(
+      'StripeConnectFiatAdapter apiBaseUrl cannot target loopback, link-local, or private network hosts',
+    );
+  }
+
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+function validateHttpCallbackUrl(rawUrl: string, fieldName: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`StripeConnectFiatAdapter ${fieldName} must be a valid URL`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(
+      `StripeConnectFiatAdapter ${fieldName} must use http: or https: scheme`,
+    );
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error(
+      `StripeConnectFiatAdapter ${fieldName} must not contain userinfo credentials`,
+    );
+  }
+  return parsed.toString();
+}
+
+function scrubStripeSecrets(rawText: string, configuredSecretKey: string): string {
+  let scrubbed = rawText;
+  if (configuredSecretKey.length > 0 && scrubbed.includes(configuredSecretKey)) {
+    scrubbed = scrubbed.split(configuredSecretKey).join('[REDACTED_STRIPE_KEY]');
+  }
+  scrubbed = scrubbed.replace(
+    /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]+\b/g,
+    '[REDACTED_STRIPE_KEY]',
+  );
+  scrubbed = scrubbed.replace(
+    /\b(?:sk|rk)_[A-Za-z0-9_]{8,}\b/g,
+    '[REDACTED_STRIPE_KEY]',
+  );
+  return scrubbed.slice(0, 500);
 }
 
 /**
@@ -207,9 +342,8 @@ export class StripeConnectFiatAdapter implements ConnectPaymentAdapter {
       throw new Error('StripeConnectFiatAdapter requires a non-empty stripeSecretKey');
     }
     this.stripeSecretKey = trimmedKey;
-    this.apiBaseUrl = (options.apiBaseUrl ?? 'https://api.stripe.com/v1').replace(
-      /\/+$/,
-      '',
+    this.apiBaseUrl = validateStripeApiBaseUrl(
+      options.apiBaseUrl ?? 'https://api.stripe.com/v1',
     );
     this.defaultCurrency = (options.defaultCurrency ?? 'usd').toLowerCase();
     this.resolveConnectedAccountId = options.resolveConnectedAccountId;
@@ -222,20 +356,31 @@ export class StripeConnectFiatAdapter implements ConnectPaymentAdapter {
     idempotencyKey: string,
   ): Promise<T> {
     const body = new URLSearchParams(params);
-    const res = await this.fetchImpl(`${this.apiBaseUrl}${path}`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${this.stripeSecretKey}`,
-        'content-type': 'application/x-www-form-urlencoded',
-        'idempotency-key': idempotencyKey,
-      },
-      body: body.toString(),
-      signal: AbortSignal.timeout(10_000),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.apiBaseUrl}${path}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${this.stripeSecretKey}`,
+          'content-type': 'application/x-www-form-urlencoded',
+          'idempotency-key': idempotencyKey,
+        },
+        body: body.toString(),
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Stripe Connect API ${path} transport failure: ${scrubStripeSecrets(msg, this.stripeSecretKey)}`,
+      );
+    }
 
     if (!res.ok) {
       const errBody = await res.text();
-      throw new Error(`Stripe Connect API ${path} failed (${res.status}): ${errBody}`);
+      const safeErrBody = scrubStripeSecrets(errBody, this.stripeSecretKey);
+      throw new Error(
+        `Stripe Connect API ${path} failed (${res.status}): ${safeErrBody}`,
+      );
     }
     return (await res.json()) as T;
   }
@@ -243,6 +388,15 @@ export class StripeConnectFiatAdapter implements ConnectPaymentAdapter {
   async createAccountOnboarding(
     input: ConnectAccountOnboardingParams,
   ): Promise<ConnectAccountOnboardingReceipt> {
+    const returnUrl = validateHttpCallbackUrl(
+      input.returnUrl ?? 'https://app.botworld.local/connect/return',
+      'returnUrl',
+    );
+    const refreshUrl = validateHttpCallbackUrl(
+      input.refreshUrl ?? 'https://app.botworld.local/connect/refresh',
+      'refreshUrl',
+    );
+
     const account = await this.postStripeForm<{ id: string }>(
       '/accounts',
       {
@@ -257,8 +411,8 @@ export class StripeConnectFiatAdapter implements ConnectPaymentAdapter {
       {
         account: account.id,
         type: 'account_onboarding',
-        return_url: input.returnUrl ?? 'https://app.botworld.local/connect/return',
-        refresh_url: input.refreshUrl ?? 'https://app.botworld.local/connect/refresh',
+        return_url: returnUrl,
+        refresh_url: refreshUrl,
       },
       `onboard-link:${input.workspaceId}:${input.nowMs ?? Date.now()}`,
     );

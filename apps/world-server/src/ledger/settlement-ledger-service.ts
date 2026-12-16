@@ -38,6 +38,23 @@ export class InvalidWebhookSignatureError extends Error {
   }
 }
 
+export class EscrowStateError extends Error {
+  override readonly name = 'EscrowStateError';
+  readonly statusCode: 404 | 409;
+  readonly code: 'ESCROW_HOLD_NOT_FOUND' | 'ESCROW_HOLD_CONFLICT';
+
+  constructor(
+    statusCode: 404 | 409,
+    code: 'ESCROW_HOLD_NOT_FOUND' | 'ESCROW_HOLD_CONFLICT',
+    message: string,
+  ) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
 export interface SettlementLedgerServiceOptions {
   enableStripeConnectEscrow?: boolean;
   connectAdapter?: ConnectPaymentAdapter;
@@ -80,12 +97,72 @@ export interface RefundEscrowInput {
   nowMs: number;
 }
 
+interface SettledJournalRow {
+  settled_journal_id: string | null;
+  journal_id: string | null;
+  idempotency_key: string | null;
+  memo: string | null;
+  total_units: number | string | null;
+  postings_json: LedgerPostingLine[] | null;
+  created_at_ms: number | string | null;
+}
+
 function assertPositiveIntegerUnits(amountUnits: number, label: string): void {
   if (!Number.isInteger(amountUnits) || amountUnits <= 0) {
     throw new UnbalancedJournalError(
       `${label} must be a positive integer (received ${String(amountUnits)})`,
     );
   }
+}
+
+async function lookupMatchingSettledJournal(
+  tx: DbClient,
+  holdId: string,
+  namespacedIdempotencyKey: string,
+): Promise<LedgerJournalReceipt | null> {
+  const res = await tx.query<SettledJournalRow>(
+    `
+      SELECT
+        eh.settled_journal_id,
+        j.id AS journal_id,
+        j.idempotency_key,
+        j.memo,
+        j.total_units,
+        j.postings_json,
+        j.created_at_ms
+      FROM escrow_holds eh
+      LEFT JOIN ledger_journals j
+        ON j.id = eh.settled_journal_id
+       AND j.idempotency_key = $2
+      WHERE eh.id = $1::uuid
+      LIMIT 1
+    `,
+    [holdId, namespacedIdempotencyKey],
+  );
+
+  const row = res.rows[0];
+  if (
+    !row ||
+    !row.settled_journal_id ||
+    !row.journal_id ||
+    row.journal_id !== row.settled_journal_id ||
+    row.idempotency_key !== namespacedIdempotencyKey ||
+    !row.memo ||
+    row.total_units === null ||
+    !Array.isArray(row.postings_json) ||
+    row.created_at_ms === null
+  ) {
+    return null;
+  }
+
+  return {
+    id: row.journal_id,
+    idempotencyKey: row.idempotency_key,
+    memo: row.memo,
+    totalUnits: Number(row.total_units),
+    postings: row.postings_json,
+    createdAtMs: Number(row.created_at_ms),
+  };
 }
 
 /**
@@ -119,7 +196,7 @@ export class SettlementLedgerService {
     }
 
     return LedgerRepo.insertBalancedJournal(tx, {
-      idempotencyKey,
+      idempotencyKey: `mint:${idempotencyKey}`,
       memo,
       rail: 'WORKSPACE_CREDITS',
       postings: [
@@ -268,10 +345,14 @@ export class SettlementLedgerService {
 
     const hold = await LedgerRepo.getEscrowHoldById(tx, escrowHoldId);
     if (!hold) {
-      throw new Error(
+      throw new EscrowStateError(
+        404,
+        'ESCROW_HOLD_NOT_FOUND',
         `Escrow hold ${escrowHoldId} not found or inaccessible to current workspace`,
       );
     }
+
+    const namespacedJournalKey = `escrow-release:${hold.id}:${idempotencyKey}`;
 
     const rawSplits = input.royaltySplits ?? [];
     let totalRoyaltyUnits = 0;
@@ -304,6 +385,24 @@ export class SettlementLedgerService {
       );
     }
 
+    if (hold.status !== 'HELD') {
+      if (hold.status === 'RELEASED') {
+        const existingJournal = await lookupMatchingSettledJournal(
+          tx,
+          hold.id,
+          namespacedJournalKey,
+        );
+        if (existingJournal) {
+          return { hold, journal: existingJournal };
+        }
+      }
+      throw new EscrowStateError(
+        409,
+        'ESCROW_HOLD_CONFLICT',
+        `Escrow hold ${hold.id} is already ${hold.status} and cannot be released under idempotencyKey "${idempotencyKey}"`,
+      );
+    }
+
     const payeeNetUnits = hold.amountUnits - totalRoyaltyUnits;
     const postings: LedgerPostingLine[] = [
       {
@@ -329,25 +428,6 @@ export class SettlementLedgerService {
       });
     }
 
-    // Idempotent replay when already RELEASED under the same idempotencyKey
-    if (hold.status === 'RELEASED') {
-      const journal = await LedgerRepo.insertBalancedJournal(tx, {
-        idempotencyKey,
-        memo: `Release escrow ${hold.id}`,
-        rail: hold.rail,
-        postings,
-        nowMs: input.nowMs,
-        escrowHoldId: hold.id,
-      });
-      return { hold, journal };
-    }
-
-    if (hold.status !== 'HELD') {
-      throw new Error(
-        `Escrow hold ${hold.id} cannot be released from terminal status ${hold.status}`,
-      );
-    }
-
     if (
       hold.rail === 'STRIPE_CONNECT_FIAT' &&
       this.connectAdapter &&
@@ -358,13 +438,13 @@ export class SettlementLedgerService {
         payeeWorkspaceId: hold.payeeWorkspaceId,
         payeeNetUnits,
         royaltySplits: nonZeroSplits,
-        idempotencyKey,
+        idempotencyKey: namespacedJournalKey,
         nowMs: input.nowMs,
       });
     }
 
     const journal = await LedgerRepo.insertBalancedJournal(tx, {
-      idempotencyKey,
+      idempotencyKey: namespacedJournalKey,
       memo: `Release escrow ${hold.id}`,
       rail: hold.rail,
       postings,
@@ -395,10 +475,39 @@ export class SettlementLedgerService {
 
     const hold = await LedgerRepo.getEscrowHoldById(tx, escrowHoldId);
     if (!hold) {
-      throw new Error(
+      throw new EscrowStateError(
+        404,
+        'ESCROW_HOLD_NOT_FOUND',
         `Escrow hold ${escrowHoldId} not found or inaccessible to current workspace`,
       );
     }
+
+    const namespacedJournalKey = `escrow-refund:${hold.id}:${idempotencyKey}`;
+
+    if (hold.status !== 'HELD') {
+      if (hold.status === 'REFUNDED') {
+        const existingJournal = await lookupMatchingSettledJournal(
+          tx,
+          hold.id,
+          namespacedJournalKey,
+        );
+        if (existingJournal) {
+          return { hold, journal: existingJournal };
+        }
+      }
+      throw new EscrowStateError(
+        409,
+        'ESCROW_HOLD_CONFLICT',
+        `Escrow hold ${hold.id} is already ${hold.status} and cannot be refunded under idempotencyKey "${idempotencyKey}"`,
+      );
+    }
+
+    // For STRIPE_CONNECT_FIAT, burn refunded fiat inflow back to SYSTEM:SYSTEM_ISSUANCE
+    // so refunded external payments never leave unbacked free credits in payer:AVAILABLE.
+    const refundCreditAccountKey =
+      hold.rail === 'STRIPE_CONNECT_FIAT'
+        ? 'SYSTEM:SYSTEM_ISSUANCE'
+        : `${hold.payerWorkspaceId}:AVAILABLE`;
 
     const postings: LedgerPostingLine[] = [
       {
@@ -407,29 +516,11 @@ export class SettlementLedgerService {
         amountUnits: hold.amountUnits,
       },
       {
-        accountKey: `${hold.payerWorkspaceId}:AVAILABLE`,
+        accountKey: refundCreditAccountKey,
         direction: 'CREDIT',
         amountUnits: hold.amountUnits,
       },
     ];
-
-    if (hold.status === 'REFUNDED') {
-      const journal = await LedgerRepo.insertBalancedJournal(tx, {
-        idempotencyKey,
-        memo: `Refund escrow ${hold.id}`,
-        rail: hold.rail,
-        postings,
-        nowMs: input.nowMs,
-        escrowHoldId: hold.id,
-      });
-      return { hold, journal };
-    }
-
-    if (hold.status !== 'HELD') {
-      throw new Error(
-        `Escrow hold ${hold.id} cannot be refunded from terminal status ${hold.status}`,
-      );
-    }
 
     if (
       hold.rail === 'STRIPE_CONNECT_FIAT' &&
@@ -440,13 +531,13 @@ export class SettlementLedgerService {
         externalReferenceId: hold.externalReferenceId,
         payerWorkspaceId: hold.payerWorkspaceId,
         amountUnits: hold.amountUnits,
-        idempotencyKey,
+        idempotencyKey: namespacedJournalKey,
         nowMs: input.nowMs,
       });
     }
 
     const journal = await LedgerRepo.insertBalancedJournal(tx, {
-      idempotencyKey,
+      idempotencyKey: namespacedJournalKey,
       memo: `Refund escrow ${hold.id}`,
       rail: hold.rail,
       postings,
