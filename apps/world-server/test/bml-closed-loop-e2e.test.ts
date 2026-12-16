@@ -2,12 +2,16 @@ import Fastify from 'fastify';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { validateA2uiEnvelope } from '@botworld/a2ui';
 import {
+  CheckoutRepo,
   createDbPool,
   DeliverablesRepo,
+  FlowsRepo,
   GatekeeperRepo,
   runMigrations,
   SocialOutboundRepo,
+  TreatiesRepo,
   withTenantContext,
+  type DbClient,
 } from '@botworld/db';
 import { buildCrosswalkMcpTools } from '@botworld/mcp-crosswalk';
 import { DeliverableLifecycleService } from '../src/deliverables/lifecycle-service.js';
@@ -1033,5 +1037,394 @@ describe('Closed-Loop BML Campaign Verification (Intra-Company, Inter-Company JV
     } finally {
       await app.close();
     }
+  });
+
+  it('aligns_live_experiment_ports_preserves_this_binding_enforces_sub_action_visa_scopes_uuid_escrow_and_prevents_orphan_treaties', async () => {
+    const wsHost = '44444444-4444-4444-8444-444444444444';
+    const wsPartner = '55555555-5555-4555-8555-555555555555';
+    const utilityGrid = new UtilityGridService();
+    const realGatekeeper = new GatekeeperService(utilityGrid);
+    const realTreatyService = new TreatyAuthorizationService(realGatekeeper);
+    const realLedgerService = new SettlementLedgerService({
+      enableStripeConnectEscrow: false,
+    });
+    const realCheckoutService = new ByokStripeCheckoutService(undefined, {
+      dbPool: pool,
+    });
+    const dnc = new DncRegistryService();
+
+    // Class-based ports that rely on `this` binding and real VariantExperimentResolver contracts
+    class StatefulFlowService {
+      private readonly prefix = 'flow-live';
+      async ensureBlueprintActive(
+        _tx: DbClient,
+        input: { workspaceId: string; blueprintId: string; nowMs: number },
+      ) {
+        if (this.prefix !== 'flow-live') {
+          throw new Error('Lost `this` binding on FlowBlueprintService');
+        }
+        return {
+          blueprintId: input.blueprintId,
+          domain: 'SALES_FUNNEL' as const,
+        };
+      }
+    }
+
+    class StatefulExperimentResolver {
+      readonly recordedSubjects: string[] = [];
+      readonly recordedConversions: boolean[] = [];
+
+      async recordOutcome(
+        _tx: DbClient,
+        input: {
+          workspaceId?: string;
+          blueprintId: string;
+          subjectKey: string;
+          actorOccupantId?: string;
+          converted?: boolean;
+          revenueCents?: number;
+        },
+      ): Promise<void> {
+        // Real VariantExperimentResolver calls input.subjectKey.trim() and accesses `this`
+        this.recordedSubjects.push(input.subjectKey.trim());
+        this.recordedConversions.push(Boolean(input.converted));
+      }
+
+      async declareWinner(
+        _tx: DbClient,
+        _input: { blueprintId: string },
+      ): Promise<{ winningVariantId?: string; metricLiftPct: number }> {
+        if (!Array.isArray(this.recordedSubjects)) {
+          throw new Error('Lost `this` binding on VariantExperimentResolver');
+        }
+        // Simulate < 30 samples COLLECTING_SAMPLE where winningVariantId is undefined
+        return { winningVariantId: undefined, metricLiftPct: 0 };
+      }
+    }
+
+    const statefulFlow = new StatefulFlowService();
+    const statefulExperiment = new StatefulExperimentResolver();
+    const socialCalendar = new SocialCalendarService({
+      registry: createDefaultSocialRegistry(),
+      gatekeeper: realGatekeeper,
+      utilityGrid,
+    });
+
+    const orchestrator = new BmlCampaignOrchestrator({
+      intelClient: {
+        harvestResearch: vi.fn().mockResolvedValue({
+          channel: 'web',
+          items: [{ title: 'Checkout velocity', summary: 'Fast' }],
+        }),
+        extractBrandDna: vi.fn().mockResolvedValue({
+          brand_name: 'Nova',
+          primary_colors: ['#0f172a'],
+          fonts: ['Inter'],
+          tone_of_voice: 'Crisp',
+        }),
+        renderCreative: vi.fn().mockResolvedValue({
+          image_url: 's3://botworld-artifacts/nova/card.png',
+          width: 1080,
+          height: 1080,
+        }),
+        clipAndScoreVideo: vi.fn().mockResolvedValue({
+          clip_video_url: 's3://botworld-artifacts/nova/clip.mp4',
+          overall_score: 90.0,
+        }),
+      },
+      flowService: statefulFlow,
+      experimentResolver: statefulExperiment,
+      checkoutService: realCheckoutService,
+      socialCalendar,
+      verifier: new EmailVerificationService({
+        dnc,
+        resolveMx: vi
+          .fn()
+          .mockResolvedValue([{ exchange: 'mx.nova.io', priority: 10 }]),
+      }),
+      outboundGate: new OutboundGateValidator({ dnc }),
+      mailRegistry: createDefaultMailRegistry({ dnc }),
+      lifecycle: new DeliverableLifecycleService(),
+      utilityGrid,
+      gatekeeper: realGatekeeper,
+      treatyService: realTreatyService,
+      ledgerService: realLedgerService,
+    });
+
+    // Seed a real FlowBlueprint, FlowVariant, CheckoutOffer, and CheckoutOrder
+    // and mint TIER_1 grants for BOTH Bml.LaunchCampaign AND Social.PublishPost (no TIER_2 autopilot!)
+    const { blueprintId, orderId, launchGrant1, launchGrant2, socialGrant2 } =
+      await withTenantContext(pool, { workspaceId: wsHost }, async (tx) => {
+        const bp = await FlowsRepo.insertBlueprint(tx, {
+          workspaceId: wsHost,
+          domain: 'SALES_FUNNEL',
+          slug: 'nova-ops-funnel',
+          title: 'Nova Ops Funnel',
+          semver: '1.0.0',
+          nodes: [
+            {
+              id: 'n1',
+              kind: 'LANDING_HERO',
+              blockType: 'Hero@1.0.0',
+              label: 'Hero',
+              props: {},
+            },
+          ],
+          edges: [],
+          nowMs: 400_000,
+        });
+        const variant = await FlowsRepo.insertVariant(tx, {
+          blueprintId: bp.id,
+          name: 'Control',
+          nodesOverride: bp.nodes,
+          edgesOverride: bp.edges,
+          trafficWeightBps: 10_000,
+          nowMs: 400_050,
+        });
+        const offer = await CheckoutRepo.insertOffer(tx, {
+          workspaceId: wsHost,
+          blueprintId: bp.id,
+          title: 'Nova Ops Suite',
+          priceCents: 64_000,
+          currency: 'USD',
+          nowMs: 400_080,
+        });
+        const order = await CheckoutRepo.insertCheckoutOrder(tx, {
+          workspaceId: wsHost,
+          blueprintId: bp.id,
+          variantId: variant.id,
+          offerId: offer.id,
+          customerEmail: 'founder@nova.io',
+          currency: 'USD',
+          totalCents: 64_000,
+          idempotencyKey: 'ord-nova-1',
+          nowMs: 400_100,
+        });
+
+        const mintGrant = async (
+          actionKey: string,
+          deliverableCode: string,
+          nowMs: number,
+        ): Promise<string> => {
+          let gateErr: ApprovalRequired403Error | undefined;
+          try {
+            await realGatekeeper.authorizeOrThrow(tx, {
+              workspaceId: wsHost,
+              actorOccupantId: botA,
+              actionKey,
+              deliverableCode,
+              summary: `Approve ${actionKey} for ${deliverableCode}`,
+              nowMs,
+            });
+          } catch (err) {
+            gateErr = err as ApprovalRequired403Error;
+          }
+          const decided = await realGatekeeper.decideHumanApproval(tx, {
+            approvalRequestId: gateErr!.approvalRequestId,
+            humanOccupantId: humanA,
+            sessionKind: 'HUMAN_USER',
+            decision: 'APPROVE',
+            nowMs: nowMs + 10,
+          });
+          return decided.approvalGrantId!;
+        };
+
+        const g1 = await mintGrant('Bml.LaunchCampaign', 'DLV-SOC-FAIL-1', 401_000);
+        const g2 = await mintGrant('Bml.LaunchCampaign', 'DLV-SOC-OK-1', 402_000);
+        const sg2 = await mintGrant('Social.PublishPost', 'DLV-SOC-OK-1', 402_100);
+
+        return {
+          blueprintId: bp.id,
+          orderId: order.id,
+          launchGrant1: g1,
+          launchGrant2: g2,
+          socialGrant2: sg2,
+        };
+      });
+
+    // 1. When Social.PublishPost is TIER_1 and socialApprovalGrantId is omitted, publishDuePosts fails with 403
+    //    AND cancels the in-memory scheduled variants so they never leak into subsequent runs!
+    await expect(
+      withTenantContext(pool, { workspaceId: wsHost }, (tx) =>
+        orchestrator.runIntraCompanyBmlLoop(tx, {
+          workspaceId: wsHost,
+          actorOccupantId: botA,
+          deliverableCode: 'DLV-SOC-FAIL-1',
+          nextDeliverableCode: 'DLV-SOC-FAIL-2',
+          blueprintId,
+          brandUrl: 'https://nova.example',
+          recipientEmail: 'founder@nova.io',
+          platforms: ['x'],
+          approvalGrantId: launchGrant1,
+          nowMs: 405_000,
+        }),
+      ),
+    ).rejects.toBeInstanceOf(ApprovalRequired403Error);
+
+    const pendingVariants = socialCalendar
+      .listCampaigns(wsHost)
+      .flatMap((c) => c.variants)
+      .filter((v) => v.status === 'SCHEDULED');
+    expect(pendingVariants).toHaveLength(0);
+
+    // 2. Passing socialApprovalGrantId succeeds, preserves `this` across all class ports,
+    //    supplies subjectKey/converted to recordOutcome, and falls back undefined winningVariantId -> 'control'
+    const okIntra = await withTenantContext(
+      pool,
+      { workspaceId: wsHost },
+      (tx) =>
+        orchestrator.runIntraCompanyBmlLoop(tx, {
+          workspaceId: wsHost,
+          actorOccupantId: botA,
+          deliverableCode: 'DLV-SOC-OK-1',
+          nextDeliverableCode: 'DLV-SOC-OK-2',
+          blueprintId,
+          brandUrl: 'https://nova.example',
+          recipientEmail: 'founder@nova.io',
+          platforms: ['x'],
+          orderId,
+          approvalGrantId: launchGrant2,
+          socialApprovalGrantId: socialGrant2,
+          nowMs: 410_000,
+        }),
+    );
+
+    expect(okIntra.winningVariantId).toBe('control');
+    expect(okIntra.measuredRevenueCents).toBe(64_000);
+    expect(statefulExperiment.recordedSubjects).toEqual([
+      `DLV-SOC-OK-1:${blueprintId}`,
+    ]);
+    expect(statefulExperiment.recordedConversions).toEqual([true]);
+
+    // 3. JV hardening: invalid/missing UUID escrowHoldId, out-of-scope requestedActionScope,
+    //    missing sub-action visa scope, and missing nextDeliverableCode visa scope all fail closed
+    //    WITHOUT leaving any orphaned ACTIVE treaties in collaboration_treaties!
+    await expect(
+      orchestrator.runInterCompanyJvBmlLoop(pool, {
+        hostWorkspaceId: wsHost,
+        partnerWorkspaceId: wsPartner,
+        visitingBotId: botB,
+        deliverableCode: 'DLV-JV-HARD-1',
+        nextDeliverableCode: 'DLV-JV-HARD-2',
+        blueprintId: 'bp-nova-jv',
+        brandUrl: 'https://nova.example',
+        recipientEmail: 'founder@nova.io',
+        escrowHoldId: 'not-a-valid-uuid',
+        nowMs: 420_000,
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'INVALID_ESCROW_HOLD_ID',
+    });
+
+    const dummyHoldUuid = '12345678-1234-4234-8234-1234567890ab';
+
+    await expect(
+      orchestrator.runInterCompanyJvBmlLoop(pool, {
+        hostWorkspaceId: wsHost,
+        partnerWorkspaceId: wsPartner,
+        visitingBotId: botB,
+        deliverableCode: 'DLV-JV-HARD-1',
+        nextDeliverableCode: 'DLV-JV-HARD-2',
+        blueprintId: 'bp-nova-jv',
+        brandUrl: 'https://nova.example',
+        recipientEmail: 'founder@nova.io',
+        escrowHoldId: dummyHoldUuid,
+        requestedActionScope: 'forbidden:billing_admin',
+        nowMs: 421_000,
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'VISA_SCOPE_DENIED',
+    });
+
+    // Missing 'outbound.send' sub-action in visaAllowedActions -> 403 VISA_SCOPE_DENIED + zero ACTIVE treaties
+    await expect(
+      orchestrator.runInterCompanyJvBmlLoop(pool, {
+        hostWorkspaceId: wsHost,
+        partnerWorkspaceId: wsPartner,
+        visitingBotId: botB,
+        deliverableCode: 'DLV-JV-HARD-1',
+        nextDeliverableCode: 'DLV-JV-HARD-2',
+        blueprintId: 'bp-nova-jv',
+        brandUrl: 'https://nova.example',
+        recipientEmail: 'founder@nova.io',
+        escrowHoldId: dummyHoldUuid,
+        visaAllowedActions: [
+          'embassy.bml_campaign',
+          'deliverables.advance',
+          'social.publish',
+        ],
+        nowMs: 422_000,
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'VISA_SCOPE_DENIED',
+    });
+
+    // Pre-existing visa missing nextDeliverableCode ('DLV-JV-HARD-2') -> 403 VISA_SCOPE_DENIED + zero ACTIVE treaties
+    const narrowVisa = await withTenantContext(
+      pool,
+      { workspaceId: wsHost },
+      (tx) =>
+        realTreatyService.issueVisitingBotWorkVisa(tx, {
+          hostWorkspaceId: wsHost,
+          homeWorkspaceId: wsPartner,
+          botOccupantId: botB,
+          allowedActions: [
+            'embassy.bml_campaign',
+            'deliverables.advance',
+            'social.publish',
+            'outbound.send',
+          ],
+          allowedDeliverableCodes: ['DLV-JV-HARD-1'], // omits DLV-JV-HARD-2!
+          durationMs: 60_000,
+          nowMs: 423_000,
+        }),
+    );
+
+    await expect(
+      orchestrator.runInterCompanyJvBmlLoop(pool, {
+        hostWorkspaceId: wsHost,
+        partnerWorkspaceId: wsPartner,
+        visitingBotId: botB,
+        deliverableCode: 'DLV-JV-HARD-1',
+        nextDeliverableCode: 'DLV-JV-HARD-2',
+        blueprintId: 'bp-nova-jv',
+        brandUrl: 'https://nova.example',
+        recipientEmail: 'founder@nova.io',
+        visaId: narrowVisa.id,
+        escrowHoldId: dummyHoldUuid,
+        nowMs: 424_000,
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'VISA_SCOPE_DENIED',
+    });
+
+    // Mid-campaign deterministic QA failure after treaty activation revokes the treaty cleanly
+    await expect(
+      orchestrator.runInterCompanyJvBmlLoop(pool, {
+        hostWorkspaceId: wsHost,
+        partnerWorkspaceId: wsPartner,
+        visitingBotId: botB,
+        deliverableCode: 'DLV-JV-QA-REVOKE-1',
+        nextDeliverableCode: 'DLV-JV-QA-REVOKE-2',
+        blueprintId,
+        brandUrl: 'https://nova.example',
+        recipientEmail: 'founder@nova.io',
+        socialBaseText:
+          'JV post leaking secret sk-proj-ABCDEF1234567890abcdef',
+        escrowHoldId: dummyHoldUuid,
+        nowMs: 425_000,
+      }),
+    ).rejects.toThrow(BmlQaGateError);
+
+    const hostTreaties = await withTenantContext(
+      pool,
+      { workspaceId: wsHost },
+      (tx) => TreatiesRepo.listTreaties(tx),
+    );
+    expect(hostTreaties.filter((t) => t.status === 'ACTIVE')).toHaveLength(0);
   });
 });

@@ -22,6 +22,7 @@ import type {
   SocialPlatform,
   SocialPublishReceipt,
 } from '@botworld/shared';
+import { ByokStripeCheckoutService } from '../checkout/byok-stripe-checkout-service.js';
 import type { UtilityGridService } from '../civic/utility-grid.js';
 import type { DeliverableLifecycleService } from '../deliverables/lifecycle-service.js';
 import {
@@ -30,6 +31,7 @@ import {
 } from '../gatekeeper/gatekeeper-service.js';
 import {
   TreatyAuthorizationService,
+  VisaAuthorizationError,
   type AssertVisaScopeInput,
   type IssueVisitingBotWorkVisaInput,
 } from '../intercompany/treaty-authorization-service.js';
@@ -64,6 +66,25 @@ const DEFAULT_JV_VISA_ACTIONS = [
   'outbound.send',
 ] as const;
 const DEFAULT_JV_VISA_DURATION_MS = 3_600_000;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export class BmlValidationError extends Error {
+  override readonly name = 'BmlValidationError';
+  readonly statusCode: number;
+  readonly code: 'INVALID_ESCROW_HOLD_ID' | 'INVALID_BML_INPUT';
+
+  constructor(
+    code: 'INVALID_ESCROW_HOLD_ID' | 'INVALID_BML_INPUT',
+    message: string,
+    statusCode = 400,
+  ) {
+    super(message);
+    this.code = code;
+    this.statusCode = statusCode;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
 
 export class BmlQaGateError extends Error {
   override readonly name = 'BmlQaGateError';
@@ -167,6 +188,9 @@ export interface BmlExperimentOutcomeInput {
   workspaceId: string;
   blueprintId: string;
   deliverableCode: string;
+  subjectKey: string;
+  actorOccupantId: string;
+  converted: boolean;
   revenueCents: number;
   socialEngagementScore: number;
   nowMs: number;
@@ -179,9 +203,14 @@ export interface BmlDeclareWinnerInput {
   nowMs: number;
 }
 
-export interface BmlExperimentWinnerResult {
-  winningVariantId: string;
+export interface BmlDeclareWinnerResponse {
+  winningVariantId?: string;
   metricLiftPct?: number;
+}
+
+export interface BmlResolvedExperimentWinner {
+  winningVariantId: string;
+  metricLiftPct: number;
 }
 
 export interface BmlExperimentResolverPort {
@@ -189,11 +218,11 @@ export interface BmlExperimentResolverPort {
     | ((input: BmlExperimentOutcomeInput) => Promise<unknown>)
     | ((tx: DbClient, input: BmlExperimentOutcomeInput) => Promise<unknown>);
   declareWinner?:
-    | ((input: BmlDeclareWinnerInput) => Promise<BmlExperimentWinnerResult>)
+    | ((input: BmlDeclareWinnerInput) => Promise<BmlDeclareWinnerResponse>)
     | ((
         tx: DbClient,
         input: BmlDeclareWinnerInput,
-      ) => Promise<BmlExperimentWinnerResult>);
+      ) => Promise<BmlDeclareWinnerResponse>);
   evaluateExperiment?: (
     tx: DbClient,
     input: { blueprintId: string; minSampleSizePerVariant?: number },
@@ -286,6 +315,8 @@ export interface IntraBmlCampaignInput {
   brandUrl: string;
   recipientEmail: string;
   approvalGrantId?: string;
+  socialApprovalGrantId?: string;
+  subjectKey?: string;
   nowMs: number;
   researchChannel?: ResearchChannel;
   researchQuery?: string;
@@ -323,6 +354,8 @@ export interface InterCompanyBmlInput {
   brandUrl: string;
   recipientEmail: string;
   approvalGrantId?: string;
+  socialApprovalGrantId?: string;
+  subjectKey?: string;
   nowMs: number;
   embassyName?: string;
   visaId?: string;
@@ -369,7 +402,10 @@ interface InternalLoopHooks {
 
 function requireNonEmpty(value: string, fieldName: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new Error(`BmlCampaignOrchestrator: ${fieldName} must be non-empty`);
+    throw new BmlValidationError(
+      'INVALID_BML_INPUT',
+      `BmlCampaignOrchestrator: ${fieldName} must be non-empty`,
+    );
   }
   return value.trim();
 }
@@ -407,6 +443,13 @@ function isTwoArgLedgerService(
   );
 }
 
+function isTwoArgCheckoutService(checkoutService: BmlCheckoutPort): boolean {
+  return (
+    checkoutService instanceof ByokStripeCheckoutService ||
+    checkoutService.recordMeasuredConversion.length >= 2
+  );
+}
+
 function extractAuthorizedGrantId(outcome: unknown): string | undefined {
   if (
     outcome &&
@@ -420,6 +463,30 @@ function extractAuthorizedGrantId(outcome: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+function buildRequiredVisaChecks(
+  primaryScope: string,
+  deliverableCode: string,
+  nextDeliverableCode: string,
+): Array<{ scope: string; deliverableCode: string }> {
+  const raw: Array<{ scope: string; deliverableCode: string }> = [
+    { scope: primaryScope, deliverableCode },
+    { scope: 'deliverables.advance', deliverableCode },
+    { scope: 'deliverables.advance', deliverableCode: nextDeliverableCode },
+    { scope: 'social.publish', deliverableCode },
+    { scope: 'outbound.send', deliverableCode },
+  ];
+  const seen = new Set<string>();
+  const deduped: Array<{ scope: string; deliverableCode: string }> = [];
+  for (const item of raw) {
+    const key = `${item.scope}::${item.deliverableCode}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(item);
+    }
+  }
+  return deduped;
 }
 
 /**
@@ -451,10 +518,25 @@ export class BmlCampaignOrchestrator {
       'partnerWorkspaceId',
     );
     const visitingBotId = requireNonEmpty(input.visitingBotId, 'visitingBotId');
+    const deliverableCode = requireNonEmpty(
+      input.deliverableCode,
+      'deliverableCode',
+    );
+    const nextDeliverableCode = requireNonEmpty(
+      input.nextDeliverableCode,
+      'nextDeliverableCode',
+    );
 
     if (hostWorkspaceId === partnerWorkspaceId) {
-      throw new Error(
+      throw new BmlValidationError(
+        'INVALID_BML_INPUT',
         'Inter-company Joint Venture BML loop requires distinct hostWorkspaceId and partnerWorkspaceId',
+      );
+    }
+    if (deliverableCode === nextDeliverableCode) {
+      throw new BmlValidationError(
+        'INVALID_BML_INPUT',
+        `deliverableCode and nextDeliverableCode must be distinct (received "${deliverableCode}")`,
       );
     }
     if (!this.deps.treatyService) {
@@ -470,25 +552,80 @@ export class BmlCampaignOrchestrator {
 
     const treatyService = this.deps.treatyService;
     const ledgerService = this.deps.ledgerService;
+    const twoArgTreaty = isTwoArgTreatyService(treatyService);
+    const twoArgLedger = isTwoArgLedgerService(ledgerService);
     const primaryScope = input.requestedActionScope ?? 'embassy.bml_campaign';
+    const presuppliedVisaId = input.visaId?.trim() || undefined;
+    const effectiveAllowedActions = input.visaAllowedActions ?? [
+      ...DEFAULT_JV_VISA_ACTIONS,
+    ];
+    const requiredVisaChecks = buildRequiredVisaChecks(
+      primaryScope,
+      deliverableCode,
+      nextDeliverableCode,
+    );
 
-    // For 1-arg mock treaty services, enforce visa scope pre-flight before creating DB rows
-    if (!isTwoArgTreatyService(treatyService)) {
-      await this.invokeAssertVisaScope(treatyService, undefined, {
-        visaId: input.visaId ?? `visa-jv-${input.deliverableCode}`,
-        botOccupantId: visitingBotId,
-        hostWorkspaceId,
-        scope: primaryScope,
-        deliverableCode: input.deliverableCode,
-        nowMs: input.nowMs,
-      });
+    // Pre-flight validation 1: require valid UUID escrowHoldId for real 2-arg SettlementLedgerService
+    const trimmedEscrowHoldId = input.escrowHoldId?.trim() || '';
+    if (twoArgLedger && !UUID_RE.test(trimmedEscrowHoldId)) {
+      throw new BmlValidationError(
+        'INVALID_ESCROW_HOLD_ID',
+        'Inter-company JV BML settlement with live SettlementLedgerService requires a valid UUID escrowHoldId',
+        400,
+      );
+    }
+
+    // Pre-flight validation 2: check visa scopes BEFORE committing any collaboration_treaties rows
+    if (!twoArgTreaty) {
+      const enforceSubActionsOnMock =
+        presuppliedVisaId !== undefined || input.visaAllowedActions !== undefined;
+      const checksToRun = enforceSubActionsOnMock
+        ? requiredVisaChecks
+        : [{ scope: primaryScope, deliverableCode }];
+
+      for (const check of checksToRun) {
+        await this.invokeAssertVisaScope(treatyService, undefined, {
+          visaId: presuppliedVisaId ?? `visa-jv-${deliverableCode}`,
+          botOccupantId: visitingBotId,
+          hostWorkspaceId,
+          scope: check.scope,
+          deliverableCode: check.deliverableCode,
+          nowMs: input.nowMs,
+        });
+      }
+    } else if (presuppliedVisaId) {
+      await withTenantContext(
+        pool,
+        { workspaceId: hostWorkspaceId, occupantId: visitingBotId },
+        async (preTx) => {
+          for (const check of requiredVisaChecks) {
+            await this.invokeAssertVisaScope(treatyService, preTx, {
+              visaId: presuppliedVisaId,
+              botOccupantId: visitingBotId,
+              hostWorkspaceId,
+              scope: check.scope,
+              deliverableCode: check.deliverableCode,
+              nowMs: input.nowMs,
+            });
+          }
+        },
+      );
+    } else {
+      for (const check of requiredVisaChecks) {
+        if (!effectiveAllowedActions.includes(check.scope)) {
+          throw new VisaAuthorizationError(
+            `Action "${check.scope}" is outside Work Visa allowedActions`,
+            'VISA_SCOPE_DENIED',
+            403,
+          );
+        }
+      }
     }
 
     // 1. Bilateral two-party treaty handshake under FORCE RLS:
     //    Host wsA proposes ('PROPOSED') -> Partner wsB accepts ('ACTIVE')
     const embassyName =
-      input.embassyName?.trim() ||
-      `JV BML Embassy (${input.deliverableCode})`;
+      input.embassyName?.trim() || `JV BML Embassy (${deliverableCode})`;
 
     const proposedTreaty = await withTenantContext(
       pool,
@@ -510,157 +647,191 @@ export class BmlCampaignOrchestrator {
         TreatiesRepo.acceptJointVentureTreaty(partnerTx, proposedTreaty.id),
     );
 
-    // 2. Execute host-scoped 8-stage BML loop with treaty-shared deliverables,
-    //    visiting work-visa scope enforcement, cross-workspace custody attribution,
-    //    and automatic escrow/royalty settlement upon reaching FIELD_MEASURED.
-    return withTenantContext(
-      pool,
-      { workspaceId: hostWorkspaceId, occupantId: visitingBotId },
-      async (tx) => {
-        let resolvedVisaId = input.visaId?.trim() || undefined;
+    // 2. Execute host-scoped 8-stage BML loop; if any downstream gate/step aborts,
+    //    revoke the newly created treaty so no orphaned ACTIVE treaty remains.
+    try {
+      return await withTenantContext(
+        pool,
+        { workspaceId: hostWorkspaceId, occupantId: visitingBotId },
+        async (tx) => {
+          let resolvedVisaId = presuppliedVisaId;
 
-        if (isTwoArgTreatyService(treatyService)) {
-          if (!resolvedVisaId && treatyService.issueVisitingBotWorkVisa) {
-            const issuedVisa = await treatyService.issueVisitingBotWorkVisa(tx, {
-              treatyId: activeTreaty.id,
-              hostWorkspaceId,
-              homeWorkspaceId: partnerWorkspaceId,
-              botOccupantId: visitingBotId,
-              allowedActions: input.visaAllowedActions ?? [
-                ...DEFAULT_JV_VISA_ACTIONS,
-              ],
-              allowedDeliverableCodes: [
-                input.deliverableCode,
-                input.nextDeliverableCode,
-              ],
-              durationMs: DEFAULT_JV_VISA_DURATION_MS,
-              nowMs: input.nowMs,
-            });
-            resolvedVisaId = issuedVisa.id;
+          if (twoArgTreaty) {
+            if (!resolvedVisaId && treatyService.issueVisitingBotWorkVisa) {
+              const issuedVisa = await treatyService.issueVisitingBotWorkVisa(
+                tx,
+                {
+                  treatyId: activeTreaty.id,
+                  hostWorkspaceId,
+                  homeWorkspaceId: partnerWorkspaceId,
+                  botOccupantId: visitingBotId,
+                  allowedActions: [...effectiveAllowedActions],
+                  allowedDeliverableCodes: [
+                    deliverableCode,
+                    nextDeliverableCode,
+                  ],
+                  durationMs: DEFAULT_JV_VISA_DURATION_MS,
+                  nowMs: input.nowMs,
+                },
+              );
+              resolvedVisaId = issuedVisa.id;
+            }
+
+            const targetVisaId =
+              resolvedVisaId ?? `visa-jv-${activeTreaty.id}`;
+            for (const check of requiredVisaChecks) {
+              await this.invokeAssertVisaScope(treatyService, tx, {
+                visaId: targetVisaId,
+                botOccupantId: visitingBotId,
+                hostWorkspaceId,
+                scope: check.scope,
+                deliverableCode: check.deliverableCode,
+                nowMs: input.nowMs,
+              });
+            }
           }
 
-          await this.invokeAssertVisaScope(treatyService, tx, {
-            visaId: resolvedVisaId ?? `visa-jv-${activeTreaty.id}`,
-            botOccupantId: visitingBotId,
-            hostWorkspaceId,
-            scope: primaryScope,
-            deliverableCode: input.deliverableCode,
-            nowMs: input.nowMs,
-          });
-        }
-
-        const executed = await this.executeClosedLoop(
-          tx,
-          {
-            workspaceId: hostWorkspaceId,
-            actorOccupantId: visitingBotId,
-            deliverableCode: input.deliverableCode,
-            nextDeliverableCode: input.nextDeliverableCode,
-            blueprintId: input.blueprintId,
-            brandUrl: input.brandUrl,
-            recipientEmail: input.recipientEmail,
-            ...(input.approvalGrantId !== undefined
-              ? { approvalGrantId: input.approvalGrantId }
-              : {}),
-            nowMs: input.nowMs,
-            ...(input.researchChannel
-              ? { researchChannel: input.researchChannel }
-              : {}),
-            ...(input.researchQuery
-              ? { researchQuery: input.researchQuery }
-              : {}),
-            ...(input.sourceVideoUrl
-              ? { sourceVideoUrl: input.sourceVideoUrl }
-              : {}),
-            ...(input.platforms ? { platforms: input.platforms } : {}),
-            ...(input.socialBaseText !== undefined
-              ? { socialBaseText: input.socialBaseText }
-              : {}),
-            ...(input.outboundSubject !== undefined
-              ? { outboundSubject: input.outboundSubject }
-              : {}),
-            ...(input.outboundBody !== undefined
-              ? { outboundBody: input.outboundBody }
-              : {}),
-            ...(input.mailProvider ? { mailProvider: input.mailProvider } : {}),
-            ...(input.senderEmail ? { senderEmail: input.senderEmail } : {}),
-            ...(input.orderId ? { orderId: input.orderId } : {}),
-            ...(input.measuredRevenueCents !== undefined
-              ? { measuredRevenueCents: input.measuredRevenueCents }
-              : {}),
-            ...(input.observedSocialMetrics
-              ? { observedSocialMetrics: input.observedSocialMetrics }
-              : {}),
-          },
-          {
-            custodyWorkspaceId: partnerWorkspaceId,
-            partnerWorkspaceId,
-            treatyId: activeTreaty.id,
-            onV1Spawned: async (hostTx, v1) => {
-              await TreatiesRepo.shareDeliverableWithTreaty(hostTx, {
-                treatyId: activeTreaty.id,
-                deliverableId: v1.id,
-                sharedAtMs: input.nowMs,
-              });
+          const executed = await this.executeClosedLoop(
+            tx,
+            {
+              workspaceId: hostWorkspaceId,
+              actorOccupantId: visitingBotId,
+              deliverableCode,
+              nextDeliverableCode,
+              blueprintId: input.blueprintId,
+              brandUrl: input.brandUrl,
+              recipientEmail: input.recipientEmail,
+              ...(input.approvalGrantId !== undefined
+                ? { approvalGrantId: input.approvalGrantId }
+                : {}),
+              ...(input.socialApprovalGrantId !== undefined
+                ? { socialApprovalGrantId: input.socialApprovalGrantId }
+                : {}),
+              ...(input.subjectKey !== undefined
+                ? { subjectKey: input.subjectKey }
+                : {}),
+              nowMs: input.nowMs,
+              ...(input.researchChannel
+                ? { researchChannel: input.researchChannel }
+                : {}),
+              ...(input.researchQuery
+                ? { researchQuery: input.researchQuery }
+                : {}),
+              ...(input.sourceVideoUrl
+                ? { sourceVideoUrl: input.sourceVideoUrl }
+                : {}),
+              ...(input.platforms ? { platforms: input.platforms } : {}),
+              ...(input.socialBaseText !== undefined
+                ? { socialBaseText: input.socialBaseText }
+                : {}),
+              ...(input.outboundSubject !== undefined
+                ? { outboundSubject: input.outboundSubject }
+                : {}),
+              ...(input.outboundBody !== undefined
+                ? { outboundBody: input.outboundBody }
+                : {}),
+              ...(input.mailProvider
+                ? { mailProvider: input.mailProvider }
+                : {}),
+              ...(input.senderEmail ? { senderEmail: input.senderEmail } : {}),
+              ...(input.orderId ? { orderId: input.orderId } : {}),
+              ...(input.measuredRevenueCents !== undefined
+                ? { measuredRevenueCents: input.measuredRevenueCents }
+                : {}),
+              ...(input.observedSocialMetrics
+                ? { observedSocialMetrics: input.observedSocialMetrics }
+                : {}),
             },
-            onFieldMeasured: async (hostTx, { deliverable, measuredRevenueCents, nowMs }) => {
-              const idempotencyKey = `bml-jv-settle:${activeTreaty.id}:${deliverable.code}`;
-              const escrowHoldId =
-                input.escrowHoldId?.trim() || `escrow-${activeTreaty.id}`;
+            {
+              custodyWorkspaceId: partnerWorkspaceId,
+              partnerWorkspaceId,
+              treatyId: activeTreaty.id,
+              onV1Spawned: async (hostTx, v1) => {
+                await TreatiesRepo.shareDeliverableWithTreaty(hostTx, {
+                  treatyId: activeTreaty.id,
+                  deliverableId: v1.id,
+                  sharedAtMs: input.nowMs,
+                });
+              },
+              onFieldMeasured: async (
+                hostTx,
+                { deliverable, measuredRevenueCents, nowMs },
+              ) => {
+                const idempotencyKey = `bml-jv-settle:${activeTreaty.id}:${deliverable.code}`;
 
-              if (isTwoArgLedgerService(ledgerService)) {
+                if (twoArgLedger) {
+                  if (!UUID_RE.test(trimmedEscrowHoldId)) {
+                    throw new BmlValidationError(
+                      'INVALID_ESCROW_HOLD_ID',
+                      'Inter-company JV BML settlement with live SettlementLedgerService requires a valid UUID escrowHoldId',
+                      400,
+                    );
+                  }
+                  return (
+                    ledgerService.settleRoyaltyAndEscrow as (
+                      client: DbClient,
+                      arg: ReleaseEscrowInput,
+                    ) => Promise<BmlLedgerSettlementResult>
+                  ).call(ledgerService, hostTx, {
+                    escrowHoldId: trimmedEscrowHoldId,
+                    ...(input.royaltySplits
+                      ? { royaltySplits: input.royaltySplits }
+                      : {}),
+                    idempotencyKey,
+                    nowMs,
+                  });
+                }
+
                 return (
                   ledgerService.settleRoyaltyAndEscrow as (
-                    client: DbClient,
-                    arg: ReleaseEscrowInput,
+                    arg: BmlLedgerSettlementInput,
                   ) => Promise<BmlLedgerSettlementResult>
-                )(hostTx, {
-                  escrowHoldId,
+                ).call(ledgerService, {
+                  escrowHoldId:
+                    trimmedEscrowHoldId || `escrow-${activeTreaty.id}`,
                   ...(input.royaltySplits
                     ? { royaltySplits: input.royaltySplits }
                     : {}),
                   idempotencyKey,
                   nowMs,
+                  treatyId: activeTreaty.id,
+                  hostWorkspaceId,
+                  partnerWorkspaceId,
+                  deliverableCode: deliverable.code,
+                  measuredRevenueCents,
                 });
-              }
+              },
+              onV2Spawned: async (hostTx, v2) => {
+                await TreatiesRepo.shareDeliverableWithTreaty(hostTx, {
+                  treatyId: activeTreaty.id,
+                  deliverableId: v2.id,
+                  sharedAtMs: input.nowMs + 8_000,
+                });
+              },
+            },
+          );
 
-              return (
-                ledgerService.settleRoyaltyAndEscrow as (
-                  arg: BmlLedgerSettlementInput,
-                ) => Promise<BmlLedgerSettlementResult>
-              )({
-                escrowHoldId,
-                ...(input.royaltySplits
-                  ? { royaltySplits: input.royaltySplits }
-                  : {}),
-                idempotencyKey,
-                nowMs,
-                treatyId: activeTreaty.id,
-                hostWorkspaceId,
-                partnerWorkspaceId,
-                deliverableCode: deliverable.code,
-                measuredRevenueCents,
-              });
-            },
-            onV2Spawned: async (hostTx, v2) => {
-              await TreatiesRepo.shareDeliverableWithTreaty(hostTx, {
-                treatyId: activeTreaty.id,
-                deliverableId: v2.id,
-                sharedAtMs: input.nowMs + 8_000,
-              });
-            },
-          },
+          return {
+            ...executed.baseResult,
+            treaty: activeTreaty,
+            ...(resolvedVisaId ? { visaId: resolvedVisaId } : {}),
+            ledgerTxId: executed.ledgerTxId,
+            settledCredits: executed.settledCredits,
+          };
+        },
+      );
+    } catch (err) {
+      try {
+        await withTenantContext(
+          pool,
+          { workspaceId: hostWorkspaceId },
+          (cleanupTx) => TreatiesRepo.revokeTreaty(cleanupTx, activeTreaty.id),
         );
-
-        return {
-          ...executed.baseResult,
-          treaty: activeTreaty,
-          ...(resolvedVisaId ? { visaId: resolvedVisaId } : {}),
-          ledgerTxId: executed.ledgerTxId,
-          settledCredits: executed.settledCredits,
-        };
-      },
-    );
+      } catch {
+        // Preserve original failure if cleanup revocation encounters a secondary error
+      }
+      throw err;
+    }
   }
 
   private async executeClosedLoop(
@@ -693,13 +864,16 @@ export class BmlCampaignOrchestrator {
     );
 
     if (deliverableCode === nextDeliverableCode) {
-      throw new Error(
+      throw new BmlValidationError(
+        'INVALID_BML_INPUT',
         `deliverableCode and nextDeliverableCode must be distinct (received "${deliverableCode}")`,
       );
     }
 
     const t0 = input.nowMs;
     const custodyWorkspaceId = hooks.custodyWorkspaceId ?? workspaceId;
+    const subjectKey =
+      input.subjectKey?.trim() || `${deliverableCode}:${blueprintId}`;
 
     // 0. Ensure target FlowBlueprint is active and spawn v1 deliverable at BRIEFED
     await this.invokeEnsureBlueprintActive(tx, {
@@ -812,7 +986,8 @@ export class BmlCampaignOrchestrator {
       this.deps.intelClient.clipAndScoreVideo({
         workspace_id: workspaceId,
         source_video_url:
-          input.sourceVideoUrl ?? `${brandUrl.replace(/\/+$/, '')}/clip-source.mp4`,
+          input.sourceVideoUrl ??
+          `${brandUrl.replace(/\/+$/, '')}/clip-source.mp4`,
         start_sec: 0,
         end_sec: 30,
         caption_style: 'hormozi_bold',
@@ -933,6 +1108,7 @@ export class BmlCampaignOrchestrator {
     // 5. POLICY_OR_HUMAN_REVIEW -> IN_TRANSIT_OR_LIVE: Gatekeeper authorization + human approvalGrantId + live dispatch
     const t5 = t0 + 5_000;
     const trimmedInputGrant = input.approvalGrantId?.trim();
+    const trimmedSocialGrant = input.socialApprovalGrantId?.trim();
     const gateOutcome = await this.invokeGatekeeper(tx, {
       workspaceId,
       actorOccupantId,
@@ -959,7 +1135,7 @@ export class BmlCampaignOrchestrator {
       nowMs: t5,
     });
 
-    this.deps.socialCalendar.createCampaignWithVariants({
+    const createdCampaign = this.deps.socialCalendar.createCampaignWithVariants({
       workspaceId,
       title: `${brandName} ${deliverableCode}`,
       baseText: socialText,
@@ -970,11 +1146,22 @@ export class BmlCampaignOrchestrator {
     });
 
     const twoArgGatekeeper = isTwoArgDbGatekeeper(this.deps.gatekeeper);
-    const socialReceipts = await this.deps.socialCalendar.publishDuePosts(t5, {
-      workspaceId,
-      actorOccupantId,
-      ...(twoArgGatekeeper ? { tx } : {}),
-    });
+    let socialReceipts: SocialPublishReceipt[];
+    try {
+      socialReceipts = await this.deps.socialCalendar.publishDuePosts(t5, {
+        workspaceId,
+        actorOccupantId,
+        ...(twoArgGatekeeper ? { tx } : {}),
+        ...(trimmedSocialGrant ? { approvalGrantId: trimmedSocialGrant } : {}),
+      });
+    } catch (err) {
+      for (const variant of createdCampaign.variants) {
+        if (variant.status === 'SCHEDULED') {
+          variant.status = 'CANCELLED';
+        }
+      }
+      throw err;
+    }
 
     const mailReceipt = await this.deps.mailRegistry.send(
       input.mailProvider ?? 'sandbox',
@@ -1024,6 +1211,9 @@ export class BmlCampaignOrchestrator {
       workspaceId,
       blueprintId,
       deliverableCode,
+      subjectKey,
+      actorOccupantId,
+      converted: conversion.revenueCents > 0,
       revenueCents: conversion.revenueCents,
       socialEngagementScore: totalEngagementScore,
       nowMs: t6,
@@ -1075,7 +1265,7 @@ export class BmlCampaignOrchestrator {
       utilityUnits: 1,
       qaReceiptJson: {
         winningVariantId: winner.winningVariantId,
-        metricLiftPct: winner.metricLiftPct ?? 0,
+        metricLiftPct: winner.metricLiftPct,
         ...(settledCredits > 0 ? { settledCredits, ledgerTxId } : {}),
       },
       nowMs: t7,
@@ -1126,7 +1316,7 @@ export class BmlCampaignOrchestrator {
         v1Deliverable: archivedStep.deliverable,
         v2Deliverable,
         winningVariantId: winner.winningVariantId,
-        metricLiftPct: winner.metricLiftPct ?? 0,
+        metricLiftPct: winner.metricLiftPct,
         measuredRevenueCents: conversion.revenueCents,
         socialReceipts,
         mailReceipt,
@@ -1141,39 +1331,40 @@ export class BmlCampaignOrchestrator {
     tx: DbClient,
     input: EnsureBlueprintActiveInput,
   ): Promise<{ blueprintId: string; domain: FlowDomain | string }> {
-    const fn = this.deps.flowService.ensureBlueprintActive;
-    if (fn.length >= 2) {
+    const flowService = this.deps.flowService;
+    if (flowService.ensureBlueprintActive.length >= 2) {
       return (
-        fn as (
+        flowService.ensureBlueprintActive as (
           client: DbClient,
           arg: EnsureBlueprintActiveInput,
         ) => Promise<{ blueprintId: string; domain: FlowDomain | string }>
-      )(tx, input);
+      ).call(flowService, tx, input);
     }
     return (
-      fn as (
+      flowService.ensureBlueprintActive as (
         arg: EnsureBlueprintActiveInput,
       ) => Promise<{ blueprintId: string; domain: FlowDomain | string }>
-    )(input);
+    ).call(flowService, input);
   }
 
   private async invokeGatekeeper(
     tx: DbClient,
     input: AuthorizeOrThrowInput,
   ): Promise<unknown> {
-    if (isTwoArgDbGatekeeper(this.deps.gatekeeper)) {
+    const gatekeeper = this.deps.gatekeeper;
+    if (isTwoArgDbGatekeeper(gatekeeper)) {
       return (
-        this.deps.gatekeeper.authorizeOrThrow as (
+        gatekeeper.authorizeOrThrow as (
           client: DbClient,
           arg: AuthorizeOrThrowInput,
         ) => Promise<unknown>
-      )(tx, input);
+      ).call(gatekeeper, tx, input);
     }
     return (
-      this.deps.gatekeeper.authorizeOrThrow as (
+      gatekeeper.authorizeOrThrow as (
         arg: AuthorizeOrThrowInput,
       ) => Promise<unknown>
-    )(input);
+    ).call(gatekeeper, input);
   }
 
   private async invokeAssertVisaScope(
@@ -1187,83 +1378,108 @@ export class BmlCampaignOrchestrator {
           client: DbClient,
           arg: AssertVisaScopeInput,
         ) => Promise<unknown>
-      )(tx, input);
+      ).call(treatyService, tx, input);
     }
     return (
       treatyService.assertVisaScopeOrThrow as (
         arg: AssertVisaScopeInput,
       ) => Promise<unknown>
-    )(input);
+    ).call(treatyService, input);
   }
 
   private async invokeRecordMeasuredConversion(
     tx: DbClient,
     input: BmlMeasuredConversionInput,
   ): Promise<{ revenueCents: number; orderId?: string }> {
-    const fn = this.deps.checkoutService.recordMeasuredConversion;
-    if (fn.length >= 2) {
+    const checkoutService = this.deps.checkoutService;
+    if (isTwoArgCheckoutService(checkoutService)) {
       return (
-        fn as (
+        checkoutService.recordMeasuredConversion as (
           client: DbClient,
           arg: BmlMeasuredConversionInput,
         ) => Promise<{ revenueCents: number; orderId?: string }>
-      )(tx, input);
+      ).call(checkoutService, tx, input);
     }
     return (
-      fn as (
+      checkoutService.recordMeasuredConversion as (
         arg: BmlMeasuredConversionInput,
       ) => Promise<{ revenueCents: number; orderId?: string }>
-    )(input);
+    ).call(checkoutService, input);
   }
 
   private async invokeRecordExperimentOutcome(
     tx: DbClient,
     input: BmlExperimentOutcomeInput,
   ): Promise<void> {
-    const fn = this.deps.experimentResolver.recordOutcome;
-    if (!fn) {
+    const experimentResolver = this.deps.experimentResolver;
+    if (!experimentResolver.recordOutcome) {
       return;
     }
-    if (fn.length >= 2) {
+    if (experimentResolver.recordOutcome.length >= 2) {
       await (
-        fn as (
+        experimentResolver.recordOutcome as (
           client: DbClient,
           arg: BmlExperimentOutcomeInput,
         ) => Promise<unknown>
-      )(tx, input);
+      ).call(experimentResolver, tx, input);
       return;
     }
-    await (fn as (arg: BmlExperimentOutcomeInput) => Promise<unknown>)(input);
+    await (
+      experimentResolver.recordOutcome as (
+        arg: BmlExperimentOutcomeInput,
+      ) => Promise<unknown>
+    ).call(experimentResolver, input);
   }
 
   private async invokeDeclareExperimentWinner(
     tx: DbClient,
     input: BmlDeclareWinnerInput,
-  ): Promise<BmlExperimentWinnerResult> {
-    const declareFn = this.deps.experimentResolver.declareWinner;
-    if (declareFn) {
-      if (declareFn.length >= 2) {
-        return (
-          declareFn as (
-            client: DbClient,
-            arg: BmlDeclareWinnerInput,
-          ) => Promise<BmlExperimentWinnerResult>
-        )(tx, input);
-      }
-      return (
-        declareFn as (
-          arg: BmlDeclareWinnerInput,
-        ) => Promise<BmlExperimentWinnerResult>
-      )(input);
+  ): Promise<BmlResolvedExperimentWinner> {
+    const experimentResolver = this.deps.experimentResolver;
+    if (experimentResolver.declareWinner) {
+      const res =
+        experimentResolver.declareWinner.length >= 2
+          ? await (
+              experimentResolver.declareWinner as (
+                client: DbClient,
+                arg: BmlDeclareWinnerInput,
+              ) => Promise<BmlDeclareWinnerResponse>
+            ).call(experimentResolver, tx, input)
+          : await (
+              experimentResolver.declareWinner as (
+                arg: BmlDeclareWinnerInput,
+              ) => Promise<BmlDeclareWinnerResponse>
+            ).call(experimentResolver, input);
+
+      const resolvedWinner =
+        typeof res?.winningVariantId === 'string' &&
+        res.winningVariantId.trim().length > 0
+          ? res.winningVariantId.trim()
+          : 'control';
+      const resolvedLift =
+        typeof res?.metricLiftPct === 'number' &&
+        Number.isFinite(res.metricLiftPct)
+          ? res.metricLiftPct
+          : 0;
+
+      return {
+        winningVariantId: resolvedWinner,
+        metricLiftPct: resolvedLift,
+      };
     }
 
-    if (this.deps.experimentResolver.evaluateExperiment) {
-      const report = await this.deps.experimentResolver.evaluateExperiment(tx, {
+    if (experimentResolver.evaluateExperiment) {
+      const report = await experimentResolver.evaluateExperiment(tx, {
         blueprintId: input.blueprintId,
       });
+      const resolvedWinner =
+        typeof report?.winningVariantId === 'string' &&
+        report.winningVariantId.trim().length > 0
+          ? report.winningVariantId.trim()
+          : 'control';
       return {
-        winningVariantId: report.winningVariantId ?? 'control',
-        metricLiftPct: Math.round((report.confidence01 ?? 0) * 100),
+        winningVariantId: resolvedWinner,
+        metricLiftPct: Math.round((report?.confidence01 ?? 0) * 100),
       };
     }
 
