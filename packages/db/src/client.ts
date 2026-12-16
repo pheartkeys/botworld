@@ -31,18 +31,33 @@ export interface TenantContext {
   occupantId?: string;
 }
 
-async function probeTcpReachable(connectionString: string, timeoutMs = 250): Promise<boolean> {
-  let host = '127.0.0.1';
-  let port = 5432;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+function parsePostgresEndpoint(
+  connectionString: string,
+): { host: string; port: number } | null {
   try {
     const parsed = new URL(connectionString);
-    if (parsed.hostname) {
-      host = parsed.hostname;
-    }
-    if (parsed.port) {
-      port = Number(parsed.port);
-    }
+    const rawHost = parsed.hostname || '127.0.0.1';
+    const host = rawHost.replace(/^\[|\]$/g, '').toLowerCase();
+    const port = parsed.port ? Number(parsed.port) : 5432;
+    return { host, port };
   } catch {
+    return null;
+  }
+}
+
+function isLoopbackPostgresUrl(connectionString: string): boolean {
+  const endpoint = parsePostgresEndpoint(connectionString);
+  if (!endpoint) {
+    return false;
+  }
+  return LOOPBACK_HOSTS.has(endpoint.host);
+}
+
+async function probeTcpReachable(connectionString: string, timeoutMs = 250): Promise<boolean> {
+  const endpoint = parsePostgresEndpoint(connectionString);
+  if (!endpoint) {
     return false;
   }
 
@@ -55,7 +70,7 @@ async function probeTcpReachable(connectionString: string, timeoutMs = 250): Pro
       resolve(ok);
     };
 
-    const socket = net.createConnection({ host, port });
+    const socket = net.createConnection({ host: endpoint.host, port: endpoint.port });
     socket.setTimeout(timeoutMs);
     socket.once('connect', () => finish(true));
     socket.once('timeout', () => finish(false));
@@ -164,13 +179,14 @@ async function createPgliteBackend(dataDir?: string): Promise<DbPool> {
       const results = await db.exec(text);
       const last = results[results.length - 1];
       const rows = (last?.rows ?? []) as R[];
-      const rowCount = last ? (last.affectedRows ?? rows.length) : 0;
+      const rowCount = last ? (rows.length > 0 ? rows.length : (last.affectedRows ?? 0)) : 0;
       return { rows, rowCount };
     }
     const res = await db.query<R>(text, values);
+    const rowCount = res.rows.length > 0 ? res.rows.length : (res.affectedRows ?? 0);
     return {
       rows: res.rows,
-      rowCount: res.affectedRows ?? res.rows.length,
+      rowCount,
     };
   };
 
@@ -227,13 +243,21 @@ export function createDbPool(connectionString?: string): DbPool {
   let ended = false;
 
   const resolveBackend = (): Promise<DbPool> => {
+    if (ended) {
+      return Promise.reject(new Error('DbPool has already been ended'));
+    }
     if (!backendPromise) {
       backendPromise = (async () => {
         if (connStr.startsWith('pglite://')) {
           return createPgliteBackend(parsePgliteDataDir(connStr));
         }
         if (connStr.startsWith('postgres://') || connStr.startsWith('postgresql://')) {
-          if (process.env.FORCE_TCP_PG === '1') {
+          const allowLoopbackPgliteFallback =
+            process.env.FORCE_TCP_PG !== '1' &&
+            process.env.NODE_ENV !== 'production' &&
+            isLoopbackPostgresUrl(connStr);
+
+          if (!allowLoopbackPgliteFallback) {
             return createPgBackend(connStr);
           }
           const reachable = await probeTcpReachable(connStr);
@@ -251,10 +275,16 @@ export function createDbPool(connectionString?: string): DbPool {
   return {
     async query<R extends DbRow = any>(text: string, values?: any[]): Promise<DbQueryResult<R>> {
       const backend = await resolveBackend();
+      if (ended) {
+        throw new Error('DbPool has already been ended');
+      }
       return backend.query<R>(text, values);
     },
     async connect(): Promise<DbPoolClient> {
       const backend = await resolveBackend();
+      if (ended) {
+        throw new Error('DbPool has already been ended');
+      }
       return backend.connect();
     },
     async end(): Promise<void> {

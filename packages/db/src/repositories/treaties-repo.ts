@@ -148,6 +148,33 @@ export const TreatiesRepo = {
     };
   },
 
+  async acceptJointVentureTreaty(
+    tx: DbClient,
+    treatyId: string,
+  ): Promise<CollaborationTreatyRecord> {
+    const res = await tx.query<TreatyRow>(
+      `
+        UPDATE collaboration_treaties
+        SET status = 'ACTIVE'
+        WHERE id = $1::uuid
+        RETURNING
+          id,
+          host_workspace_id,
+          partner_workspace_id,
+          embassy_name,
+          status,
+          created_at_ms
+      `,
+      [treatyId],
+    );
+
+    const row = res.rows[0];
+    if (!row) {
+      throw new Error(`Treaty ${treatyId} not found or not eligible for acceptance`);
+    }
+    return mapTreatyRow(row);
+  },
+
   async revokeTreaty(tx: DbClient, treatyId: string): Promise<CollaborationTreatyRecord> {
     const res = await tx.query<TreatyRow>(
       `

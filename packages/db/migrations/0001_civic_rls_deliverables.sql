@@ -149,6 +149,66 @@ CREATE TABLE IF NOT EXISTS deliverable_custody_events (
 CREATE INDEX IF NOT EXISTS idx_custody_events_deliverable_id
   ON deliverable_custody_events (deliverable_id, created_at_ms);
 
+-- ============================================================================
+-- Non-recursive Deliverable Ownership Lookup & Treaty State-Machine Trigger
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION deliverable_owner_workspace_id(target_deliverable_id UUID)
+RETURNS UUID
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT workspace_id
+  FROM public.deliverables
+  WHERE id = target_deliverable_id;
+$$;
+
+REVOKE ALL ON FUNCTION deliverable_owner_workspace_id(UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION deliverable_owner_workspace_id(UUID) TO botworld_app;
+
+CREATE OR REPLACE FUNCTION enforce_collaboration_treaty_transition()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+  caller_ws TEXT := COALESCE(current_setting('app.current_workspace_id', true), '');
+BEGIN
+  IF NEW.host_workspace_id <> OLD.host_workspace_id
+     OR NEW.partner_workspace_id <> OLD.partner_workspace_id THEN
+    RAISE EXCEPTION 'collaboration_treaties participant workspace IDs are immutable';
+  END IF;
+
+  IF NEW.created_at_ms <> OLD.created_at_ms THEN
+    RAISE EXCEPTION 'collaboration_treaties created_at_ms is immutable';
+  END IF;
+
+  IF OLD.status = 'REVOKED' THEN
+    RAISE EXCEPTION 'Revoked collaboration treaty % is terminal and cannot be modified or reactivated', OLD.id;
+  END IF;
+
+  IF OLD.status = 'ACTIVE' AND NEW.status = 'PROPOSED' THEN
+    RAISE EXCEPTION 'Cannot downgrade ACTIVE collaboration treaty % to PROPOSED', OLD.id;
+  END IF;
+
+  IF OLD.status = 'PROPOSED' AND NEW.status = 'ACTIVE' THEN
+    IF caller_ws <> OLD.partner_workspace_id::text THEN
+      RAISE EXCEPTION 'Only partner_workspace_id (%) may accept and activate a PROPOSED collaboration treaty', OLD.partner_workspace_id;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_collaboration_treaty_transition ON collaboration_treaties;
+CREATE TRIGGER trg_enforce_collaboration_treaty_transition
+  BEFORE UPDATE ON collaboration_treaties
+  FOR EACH ROW
+  EXECUTE FUNCTION enforce_collaboration_treaty_transition();
+
 -- Grant table privileges to non-BYPASSRLS runtime role
 GRANT USAGE ON SCHEMA public TO botworld_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO botworld_app;
@@ -171,7 +231,7 @@ CREATE POLICY occupants_tenant_isolation ON occupants
   USING (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''))
   WITH CHECK (workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), ''));
 
--- 2. collaboration_treaties: visible to participating host or partner workspace; created by host
+-- 2. collaboration_treaties: visible to participating host or partner workspace; created by host; REVOKED is terminal
 ALTER TABLE collaboration_treaties ENABLE ROW LEVEL SECURITY;
 ALTER TABLE collaboration_treaties FORCE ROW LEVEL SECURITY;
 
@@ -197,15 +257,18 @@ CREATE POLICY treaties_participant_update ON collaboration_treaties
   FOR UPDATE
   TO botworld_app
   USING (
-    host_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
-    OR partner_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+    status <> 'REVOKED'
+    AND (
+      host_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+      OR partner_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+    )
   )
   WITH CHECK (
     host_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
     OR partner_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
   );
 
--- 3. treaty_shared_deliverables: acyclic policy reading collaboration_treaties only
+-- 3. treaty_shared_deliverables: verifies deliverable ownership via SECURITY DEFINER helper without RLS recursion
 ALTER TABLE treaty_shared_deliverables ENABLE ROW LEVEL SECURITY;
 ALTER TABLE treaty_shared_deliverables FORCE ROW LEVEL SECURITY;
 
@@ -231,6 +294,7 @@ CREATE POLICY treaty_shares_owner_insert ON treaty_shared_deliverables
   TO botworld_app
   WITH CHECK (
     shared_by_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+    AND deliverable_owner_workspace_id(treaty_shared_deliverables.deliverable_id) = treaty_shared_deliverables.shared_by_workspace_id
     AND EXISTS (
       SELECT 1
       FROM collaboration_treaties ct
@@ -252,6 +316,7 @@ CREATE POLICY treaty_shares_owner_update ON treaty_shared_deliverables
   )
   WITH CHECK (
     shared_by_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+    AND deliverable_owner_workspace_id(treaty_shared_deliverables.deliverable_id) = treaty_shared_deliverables.shared_by_workspace_id
   );
 
 DROP POLICY IF EXISTS treaty_shares_owner_delete ON treaty_shared_deliverables;
@@ -262,7 +327,7 @@ CREATE POLICY treaty_shares_owner_delete ON treaty_shared_deliverables
     shared_by_workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
   );
 
--- 4. deliverables: own workspace OR explicitly shared via ACTIVE collaboration_treaties row
+-- 4. deliverables: own workspace OR explicitly shared by actual owner via ACTIVE collaboration_treaties row
 ALTER TABLE deliverables ENABLE ROW LEVEL SECURITY;
 ALTER TABLE deliverables FORCE ROW LEVEL SECURITY;
 
@@ -317,7 +382,7 @@ CREATE POLICY deliverables_delete_owner ON deliverables
     workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
   );
 
--- 5. deliverable_custody_events: own workspace OR explicitly shared deliverable via ACTIVE treaty
+-- 5. deliverable_custody_events: own workspace, deliverable owner, OR genuinely owner-shared deliverable via ACTIVE treaty
 ALTER TABLE deliverable_custody_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE deliverable_custody_events FORCE ROW LEVEL SECURITY;
 
@@ -327,11 +392,13 @@ CREATE POLICY custody_events_select_owner_or_treaty ON deliverable_custody_event
   TO botworld_app
   USING (
     workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
+    OR deliverable_owner_workspace_id(deliverable_custody_events.deliverable_id)::text = COALESCE(current_setting('app.current_workspace_id', true), '')
     OR EXISTS (
       SELECT 1
       FROM treaty_shared_deliverables tsd
       JOIN collaboration_treaties ct ON ct.id = tsd.treaty_id
       WHERE tsd.deliverable_id = deliverable_custody_events.deliverable_id
+        AND tsd.shared_by_workspace_id = deliverable_owner_workspace_id(deliverable_custody_events.deliverable_id)
         AND ct.status = 'ACTIVE'
         AND (
           ct.host_workspace_id = tsd.shared_by_workspace_id
@@ -350,10 +417,24 @@ CREATE POLICY custody_events_insert_owner ON deliverable_custody_events
   TO botworld_app
   WITH CHECK (
     workspace_id::text = COALESCE(current_setting('app.current_workspace_id', true), '')
-    AND EXISTS (
-      SELECT 1
-      FROM deliverables d
-      WHERE d.id = deliverable_custody_events.deliverable_id
+    AND (
+      deliverable_owner_workspace_id(deliverable_custody_events.deliverable_id) = deliverable_custody_events.workspace_id
+      OR EXISTS (
+        SELECT 1
+        FROM treaty_shared_deliverables tsd
+        JOIN collaboration_treaties ct ON ct.id = tsd.treaty_id
+        WHERE tsd.deliverable_id = deliverable_custody_events.deliverable_id
+          AND tsd.shared_by_workspace_id = deliverable_owner_workspace_id(deliverable_custody_events.deliverable_id)
+          AND ct.status = 'ACTIVE'
+          AND (
+            ct.host_workspace_id = tsd.shared_by_workspace_id
+            OR ct.partner_workspace_id = tsd.shared_by_workspace_id
+          )
+          AND (
+            ct.host_workspace_id = deliverable_custody_events.workspace_id
+            OR ct.partner_workspace_id = deliverable_custody_events.workspace_id
+          )
+      )
     )
   );
 
