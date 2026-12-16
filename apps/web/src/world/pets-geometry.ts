@@ -26,7 +26,7 @@
 
 import * as THREE from 'three';
 import { mergeGeometries, toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
-import type { BotPetShape, CitizenAvatarSpec } from '@botworld/shared';
+import type { BotPetShape, CitizenAvatarSpec, CollarIndicator } from '@botworld/shared';
 
 /** Canonical max X/Y span for normalized floating-head geometries. */
 export const NORMALIZED_HEAD_SPAN = 1.75;
@@ -35,7 +35,60 @@ const HEAD_BASE_Y = 0.28;
 const COLLAR_Y = 0.12;
 const COLLAR_RADIUS = 0.68;
 const COLLAR_TUBE_RADIUS = 0.075;
+const COLLAR_ALERT_BEACON_Y = 2.65;
 const DEFAULT_HUMAN_GRID_SIZE = 16;
+
+const COLLAR_ALERT_STYLE: Record<
+  Exclude<CollarIndicator, 'NONE'>,
+  { colorHex: string; emissiveIntensity: number; scaleY: number }
+> = {
+  AMBER_QUESTION_403: { colorHex: '#f59e0b', emissiveIntensity: 0.85, scaleY: 1.25 },
+  VISA_TEAL_GEM: { colorHex: '#14b8a6', emissiveIntensity: 0.75, scaleY: 1.35 },
+};
+
+/**
+ * Attaches or updates the lightweight `'CollarAlertBeacon'` octahedron above a citizen avatar
+ * (`AMBER_QUESTION_403` amber `#f59e0b`, `VISA_TEAL_GEM` teal `#14b8a6`, or hidden on `NONE`),
+ * preserving `0` `SkinnedMesh` bones.
+ */
+export function setCitizenCollarAlert(
+  avatarGroup: THREE.Group,
+  indicator: CollarIndicator,
+): void {
+  let beacon = avatarGroup.getObjectByName('CollarAlertBeacon') as THREE.Mesh | undefined;
+  if (!beacon) {
+    const geometry = new THREE.OctahedronGeometry(0.24, 0);
+    const material = new THREE.MeshStandardMaterial({
+      color: '#f59e0b',
+      emissive: '#f59e0b',
+      emissiveIntensity: 0.8,
+      roughness: 0.2,
+      metalness: 0.4,
+    });
+    beacon = new THREE.Mesh(geometry, material);
+    beacon.name = 'CollarAlertBeacon';
+    beacon.position.set(0, COLLAR_ALERT_BEACON_Y, 0);
+    avatarGroup.add(beacon);
+  }
+
+  beacon.userData = {
+    ...beacon.userData,
+    indicator,
+  };
+
+  if (indicator === 'NONE') {
+    beacon.visible = false;
+    return;
+  }
+
+  const style = COLLAR_ALERT_STYLE[indicator];
+  beacon.visible = true;
+  beacon.scale.set(1, style.scaleY, 1);
+  const mat = beacon.material as THREE.MeshStandardMaterial;
+  mat.color.set(style.colorHex);
+  mat.emissive.set(style.colorHex);
+  mat.emissiveIntensity = style.emissiveIntensity;
+}
 
 type OutlineShape =
   | 'squircle'
@@ -670,5 +723,6 @@ export function buildCitizenAvatarGroup(
   const capsuleTether = buildOrbitalCapsuleTether(spec.collarColorHex);
 
   root.add(headGroup, collarRing, capsuleTether);
+  setCitizenCollarAlert(root, 'NONE');
   return root;
 }

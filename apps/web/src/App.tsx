@@ -6,28 +6,50 @@ import {
   DELIVERABLE_STAGES,
   ServerWorldFrameSchema,
   UTILITY_GRID_KINDS,
+  type ApprovalRequestRecord,
+  type BotWorkVisa,
   type CameraMode,
   type CivicLensMode,
+  type CivicProposal,
   type ClientWorldFrame,
   type ConnectedCitizen,
+  type CrmOpportunity,
+  type CrmPipelineStage,
   type DeliverableBottleneckAlert,
   type DeliverableCustodyEvent,
   type DeliverableRecord,
   type DeliverableStage,
+  type FlowBlueprint,
   type TelemetryWeather,
   type UtilityGridKind,
   type UtilityGridStatus,
 } from '@botworld/shared';
 import {
+  buildApprovalGateSurface,
   buildDeliverablePassportSurface,
+  buildFlowExperimentSurface,
+  buildJointVentureVisaSurface,
   compileAgentOutputToA2ui,
   type A2uiEnvelope,
   type CivicUtilityGridMeter,
 } from '@botworld/a2ui';
 import { type A2uiSurfaceActionEvent } from './a2ui/A2uiSurfaceRenderer.js';
+import {
+  CityHallTreatyDrawer,
+  type CityHallCreditsBalance,
+} from './components/CityHallTreatyDrawer.js';
 import { TransitPassPalette, type TransitJumpTarget } from './components/TransitPassPalette.js';
 import { WorkstationSplitView } from './components/WorkstationSplitView.js';
-import { CivicWorldController, type CivicSceneSummary } from './world/civic-scene.js';
+import { KanbanCrmBoard, type KanbanMoveStageInput } from './crm/KanbanCrmBoard.js';
+import {
+  BoulevardShowroomModal,
+  type BoulevardShowroomSpec,
+} from './flows/BoulevardShowroomModal.js';
+import { FlowBlueprintBuilder } from './flows/FlowBlueprintBuilder.js';
+import {
+  CivicWorldController,
+  type CivicSceneSummary,
+} from './world/civic-scene.js';
 import { canInitializeWebGL } from './world/webgl-support.js';
 
 export interface AppProps {
@@ -39,6 +61,12 @@ export interface AppProps {
   initialWeather?: TelemetryWeather;
   initialHeadwayMs?: number;
   initialEnvelopes?: ReadonlyArray<A2uiEnvelope>;
+  initialShowrooms?: ReadonlyArray<BoulevardShowroomSpec>;
+  initialVisas?: ReadonlyArray<BotWorkVisa>;
+  initialProposals?: ReadonlyArray<CivicProposal>;
+  initialCreditsBalance?: CityHallCreditsBalance;
+  initialBlueprint?: FlowBlueprint;
+  initialCrmBoard?: Record<CrmPipelineStage, CrmOpportunity[]>;
   wsUrl?: string;
   preferredShardId?: string;
   localOccupantId?: string;
@@ -151,6 +179,7 @@ const DEFAULT_CITIZENS: ConnectedCitizen[] = [
     displayName: 'Ops Steward Bot',
     kind: 'WORKSPACE_BOT',
     workspaceId: 'ws-acme',
+    collarIndicator: 'AMBER_QUESTION_403',
     avatar: {
       kind: 'BOT_PET',
       shape: 'squircle',
@@ -169,6 +198,7 @@ const DEFAULT_CITIZENS: ConnectedCitizen[] = [
     displayName: 'Northstar Visa Envoy',
     kind: 'VISITING_VISA_BOT',
     workspaceId: 'ws-partner-northstar',
+    collarIndicator: 'VISA_TEAL_GEM',
     avatar: {
       kind: 'BOT_PET',
       shape: 'gem',
@@ -234,6 +264,209 @@ const DEFAULT_UTILITY_GRIDS: CivicUtilityGridMeter[] = [
   },
 ];
 
+const DEFAULT_SHOWROOMS: BoulevardShowroomSpec[] = [
+  {
+    slug: 'saas-demo-funnel',
+    title: 'High-Intent SaaS Demo Funnel',
+    domain: 'SALES_FUNNEL',
+    parcelCode: 'BLVD-01',
+    footTrafficScore: 52,
+    hireEscrowCredits: 350,
+    semver: '1.2.0',
+    slaTargetMs: 1_800_000,
+    summary: 'Puck storefront + instant server-priced checkout offer routing WON deals directly into CRM fulfillment.',
+  },
+  {
+    slug: '24h-fulfillment-sop',
+    title: '24h Client Fulfillment & QA SOP',
+    domain: 'OPERATIONAL_PROCESS',
+    parcelCode: 'BLVD-02',
+    footTrafficScore: 88,
+    hireEscrowCredits: 500,
+    semver: '1.0.0',
+    slaTargetMs: 86_400_000,
+    summary: 'Deterministic QA-gated production pipeline turning intake briefs into verified DLV-* capsules within 24h.',
+  },
+  {
+    slug: 'hybrid-retainer-stream',
+    title: 'Hybrid Retainer Value Stream',
+    domain: 'HYBRID_VALUE_STREAM',
+    parcelCode: 'BLVD-03',
+    footTrafficScore: 115,
+    hireEscrowCredits: 750,
+    semver: '2.0.0',
+    slaTargetMs: 43_200_000,
+    summary: 'Unified Offer Checkout + Bot Production + Deterministic QA + CRM Fulfillment pipeline with Variant B telemetry.',
+  },
+];
+
+const DEFAULT_CREDITS_BALANCE: CityHallCreditsBalance = {
+  availableUnits: 2_450,
+  heldEscrowUnits: 500,
+};
+
+const DEFAULT_VISAS: BotWorkVisa[] = [
+  {
+    id: 'visa-9',
+    treatyId: 'treaty-acme-northstar',
+    hostWorkspaceId: 'ws-acme',
+    homeWorkspaceId: 'ws-partner-northstar',
+    botOccupantId: 'visa-bot-9',
+    allowedActions: ['deliverables.advance', 'qa.verify'],
+    allowedDeliverableCodes: ['DLV-408'],
+    status: 'ACTIVE',
+    issuedAtMs: 1_734_340_000_000,
+    expiresAtMs: 1_734_440_000_000,
+  },
+];
+
+const DEFAULT_PROPOSALS: CivicProposal[] = [
+  {
+    id: 'prop-latency-track',
+    proposerOccupantId: 'bot-steward-1',
+    proposerKind: 'WORKSPACE_BOT',
+    proposerWorkspaceId: 'ws-acme',
+    category: 'AMENITY_UPGRADE',
+    title: 'Add Latency Track to Skill Eval Arena',
+    description: 'Publish verified SOP SLA cycle times and queue wait benchmarks across Blueprint Boulevard.',
+    status: 'OPEN',
+    createdAtMs: 1_734_345_000_000,
+  },
+  {
+    id: 'prop-express-loop',
+    proposerOccupantId: 'human-founder-1',
+    proposerKind: 'HUMAN_USER',
+    proposerWorkspaceId: 'ws-acme',
+    category: 'TRANSIT_LINE',
+    title: 'Extend L+1 Pneumatic Express to JV District',
+    description: 'Cut cross-company deliverable handoff headway by 35% during Golden Trade Winds.',
+    status: 'OPEN',
+    createdAtMs: 1_734_348_000_000,
+  },
+];
+
+const DEFAULT_BLUEPRINT: FlowBlueprint = {
+  id: 'bp-sop-24h',
+  workspaceId: 'ws-acme',
+  domain: 'HYBRID_VALUE_STREAM',
+  slug: '24h-fulfillment-sop',
+  title: '24h Client Fulfillment & QA SOP',
+  semver: '1.0.0',
+  slaTargetMs: 86_400_000,
+  nodes: [
+    {
+      id: 'n1',
+      kind: 'OFFER_CHECKOUT',
+      blockType: 'OfferCheckoutBlock@1.0.0',
+      label: 'Retainer Checkout',
+      props: { offerTitle: '24h Client Fulfillment Sprint', priceCents: 49900, currency: 'USD' },
+    },
+    {
+      id: 'n2',
+      kind: 'BOT_EXECUTION_STEP',
+      blockType: 'BotExecutionBlock@1.0.0',
+      label: 'Bot Squad Execution',
+      props: { agentRole: 'FulfillmentSteward', maxConcurrency: 3 },
+    },
+    {
+      id: 'n3',
+      kind: 'DETERMINISTIC_QA_STEP',
+      blockType: 'QaGateBlock@1.0.0',
+      label: 'Deterministic QA Gate',
+      props: { qaRule: 'assert_zero_regression_and_schema_valid', onFailAction: 'REWORK' },
+    },
+  ],
+  edges: [
+    { fromNodeId: 'n1', toNodeId: 'n2' },
+    { fromNodeId: 'n2', toNodeId: 'n3' },
+  ],
+  status: 'PUBLISHED',
+  createdAtMs: 1_734_340_000_000,
+};
+
+const DEFAULT_CRM_BOARD: Record<CrmPipelineStage, CrmOpportunity[]> = {
+  NEW_LEAD: [
+    {
+      id: 'opp-lead-1',
+      workspaceId: 'ws-acme',
+      contactId: 'c-vega',
+      title: 'Vega Labs Inbound Ops Audit',
+      stage: 'NEW_LEAD',
+      valueCents: 45_000,
+      blueprintId: 'saas-demo-funnel',
+      version: 1,
+      updatedAtMs: 1_734_348_000_000,
+    },
+  ],
+  QUALIFIED: [
+    {
+      id: 'opp-qual-1',
+      workspaceId: 'ws-acme',
+      contactId: 'c-solis',
+      title: 'Solis Cloud Outbound Sprint',
+      stage: 'QUALIFIED',
+      valueCents: 120_000,
+      blueprintId: 'bp-sop-24h',
+      version: 2,
+      updatedAtMs: 1_734_349_000_000,
+    },
+  ],
+  CHECKOUT_STARTED: [
+    {
+      id: 'opp-chk-1',
+      workspaceId: 'ws-acme',
+      contactId: 'c-aurora',
+      title: 'Aurora Biometrics Retainer',
+      stage: 'CHECKOUT_STARTED',
+      valueCents: 240_000,
+      blueprintId: 'hybrid-retainer-stream',
+      version: 1,
+      updatedAtMs: 1_734_350_000_000,
+    },
+  ],
+  WON: [
+    {
+      id: 'opp-won-1',
+      workspaceId: 'ws-acme',
+      contactId: 'c-northstar',
+      title: 'Northstar Boulevard Pack',
+      stage: 'WON',
+      valueCents: 150_000,
+      blueprintId: 'hybrid-retainer-stream',
+      linkedDeliverableCode: 'DLV-422',
+      version: 2,
+      updatedAtMs: 1_734_351_000_000,
+    },
+  ],
+  FULFILLMENT_ACTIVE: [
+    {
+      id: 'opp-ful-1',
+      workspaceId: 'ws-acme',
+      contactId: 'c-acme',
+      title: '24h Client Fulfillment & QA SOP',
+      stage: 'FULFILLMENT_ACTIVE',
+      valueCents: 320_000,
+      blueprintId: 'bp-sop-24h',
+      linkedDeliverableCode: 'DLV-408',
+      version: 3,
+      updatedAtMs: 1_734_352_000_000,
+    },
+  ],
+  RETENTION_OR_LOST: [],
+};
+
+const DEFAULT_APPROVAL_REQUEST: ApprovalRequestRecord = {
+  id: 'appr-408',
+  workspaceId: 'ws-acme',
+  actorOccupantId: 'bot-steward-1',
+  actionKey: 'Deliverable.ReleaseLive',
+  deliverableCode: 'DLV-408',
+  spendCredits: 120,
+  summary: 'Approve inter-company SOP Variant B handoff into live transit.',
+  status: 'PENDING',
+  createdAtMs: 1_734_350_000_000,
+};
+
 const LENS_BUTTON_LABELS: Record<CivicLensMode, string> = {
   FULL_CITY: 'Full City',
   DELIVERABLE_XRAY: 'Supply-Chain X-Ray',
@@ -272,6 +505,7 @@ function buildInitialCivicStream(
   custodyByCode: Readonly<Record<string, ReadonlyArray<DeliverableCustodyEvent>>>,
   utilityGrids: ReadonlyArray<CivicUtilityGridMeter>,
   weather: TelemetryWeather,
+  visas: ReadonlyArray<BotWorkVisa>,
 ): A2uiEnvelope[] {
   const passportStreams = deliverables.flatMap((dlv) =>
     buildDeliverablePassportSurface(
@@ -281,48 +515,43 @@ function buildInitialCivicStream(
     ),
   );
 
-  const experimentStream = compileAgentOutputToA2ui({
-    surfaceId: 'surf-exp-sop-24h',
-    cardPayload: {
-      component: 'FlowBlueprintExperimentCard',
-      props: {
-        blueprintId: 'bp-sop-24h',
-        title: '24h Client Fulfillment SOP — A/B Throughput',
-        domain: 'OPERATIONAL_PROCESS',
-        variantALabel: 'Manual Queue Handoff',
-        variantBLabel: 'Deterministic QA Gate',
-        primaryMetricLabel: 'Fulfillment Cycle Time',
-        variantAValue: '42m',
-        variantBValue: '19m',
-        winnerVariant: 'B',
+  const experimentStream = buildFlowExperimentSurface('surf-exp-sop-24h', {
+    blueprintId: 'bp-sop-24h',
+    title: '24h Client Fulfillment SOP — A/B Throughput',
+    domain: 'OPERATIONAL_PROCESS',
+    recommendation: 'WINNER_READY',
+    winningVariantId: 'var-b',
+    confidence01: 0.97,
+    variants: [
+      {
+        variantId: 'var-a',
+        name: 'Manual Queue Handoff',
+        sampleSize: 40,
+        processMetrics: {
+          meanCycleTimeMs: 42 * 60_000,
+          meanQueueWaitMs: 12 * 60_000,
+          reworkRate: 0.18,
+          slaHitRate: 0.68,
+        },
       },
-    },
+      {
+        variantId: 'var-b',
+        name: 'Deterministic QA Gate',
+        sampleSize: 40,
+        processMetrics: {
+          meanCycleTimeMs: 19 * 60_000,
+          meanQueueWaitMs: 2 * 60_000,
+          reworkRate: 0.02,
+          slaHitRate: 0.97,
+        },
+      },
+    ],
   });
 
-  const approvalStream = compileAgentOutputToA2ui({
-    surfaceId: 'surf-approval-408',
-    cardPayload: {
-      component: 'ApprovalGateCard',
-      props: {
-        approvalId: 'appr-408',
-        title: 'Tier-1 Human Release Gate — DLV-408',
-        summary: 'Approve inter-company SOP Variant B handoff into live transit.',
-        requestedByOccupantId: 'bot-steward-1',
-        workspaceId: 'ws-acme',
-        deliverableCode: 'DLV-408',
-        riskLevel: 'MEDIUM',
-        actions: [
-          {
-            actionId: 'approve_gate',
-            label: 'Grant 403 Release',
-            variant: 'primary',
-            requiresHumanSession: true,
-            payload: { approvalId: 'appr-408', deliverableCode: 'DLV-408' },
-          },
-        ],
-      },
-    },
-  });
+  const approvalStream = buildApprovalGateSurface(
+    'surf-approval-408',
+    DEFAULT_APPROVAL_REQUEST,
+  );
 
   const utilityStream = compileAgentOutputToA2ui({
     surfaceId: 'surf-utility-health',
@@ -336,21 +565,14 @@ function buildInitialCivicStream(
     },
   });
 
-  const visaStream = compileAgentOutputToA2ui({
-    surfaceId: 'surf-jv-northstar',
-    cardPayload: {
-      component: 'JointVentureVisaCard',
-      props: {
-        treatyId: 'treaty-acme-northstar',
-        embassyName: 'Acme x Northstar Embassy Plot',
-        hostWorkspaceId: 'ws-acme',
-        partnerWorkspaceId: 'ws-partner-northstar',
-        status: 'ACTIVE',
-        sharedDeliverableCodes: ['DLV-408'],
-        visitingOccupantId: 'visa-bot-9',
-      },
-    },
-  });
+  const primaryVisa = visas[0];
+  const visaStream = primaryVisa
+    ? buildJointVentureVisaSurface(
+        'surf-jv-northstar',
+        primaryVisa,
+        'Acme x Northstar Embassy Plot',
+      )
+    : [];
 
   const briefingStream = compileAgentOutputToA2ui({
     surfaceId: 'surf-civic-briefing',
@@ -409,6 +631,12 @@ export function App({
   initialWeather = 'CLEAR',
   initialHeadwayMs = 22_500,
   initialEnvelopes,
+  initialShowrooms = DEFAULT_SHOWROOMS,
+  initialVisas = DEFAULT_VISAS,
+  initialProposals = DEFAULT_PROPOSALS,
+  initialCreditsBalance = DEFAULT_CREDITS_BALANCE,
+  initialBlueprint = DEFAULT_BLUEPRINT,
+  initialCrmBoard = DEFAULT_CRM_BOARD,
   wsUrl,
   preferredShardId,
   localOccupantId,
@@ -437,6 +665,38 @@ export function App({
   const [cameraMode, setCameraMode] = useState<CameraMode>('ISOMETRIC_CAMPUS');
   const [viewMode, setViewMode] = useState<'WORLD_3D' | 'WORKSTATION'>('WORLD_3D');
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [activeOverlay, setActiveOverlay] = useState<
+    'NONE' | 'CITY_HALL' | 'FLOW_BUILDER' | 'BOULEVARD' | 'CRM'
+  >('NONE');
+  const [showrooms, setShowrooms] = useState<BoulevardShowroomSpec[]>(() => [
+    ...initialShowrooms,
+  ]);
+  const [selectedShowroomSlug, setSelectedShowroomSlug] = useState<string>(
+    () => initialShowrooms[0]?.slug ?? 'saas-demo-funnel',
+  );
+  const [visas, setVisas] = useState<BotWorkVisa[]>(() => [...initialVisas]);
+  const [proposals, setProposals] = useState<CivicProposal[]>(() => [...initialProposals]);
+  const [voteTallies, setVoteTallies] = useState<
+    Record<string, { forVotes: number; againstVotes: number }>
+  >(() => {
+    const out: Record<string, { forVotes: number; againstVotes: number }> = {};
+    for (const prop of initialProposals) {
+      out[prop.id] = { forVotes: 4, againstVotes: 1 };
+    }
+    return out;
+  });
+  const [creditsBalance, setCreditsBalance] = useState<CityHallCreditsBalance>(
+    initialCreditsBalance,
+  );
+  const [activeBlueprint, setActiveBlueprint] = useState<FlowBlueprint>(initialBlueprint);
+  const [crmBoard, setCrmBoard] = useState<Record<CrmPipelineStage, CrmOpportunity[]>>(() => ({
+    NEW_LEAD: [...initialCrmBoard.NEW_LEAD],
+    QUALIFIED: [...initialCrmBoard.QUALIFIED],
+    CHECKOUT_STARTED: [...initialCrmBoard.CHECKOUT_STARTED],
+    WON: [...initialCrmBoard.WON],
+    FULFILLMENT_ACTIVE: [...initialCrmBoard.FULFILLMENT_ACTIVE],
+    RETENTION_OR_LOST: [...initialCrmBoard.RETENTION_OR_LOST],
+  }));
   const [selectedDeliverableCode, setSelectedDeliverableCode] = useState<string | null>(
     () => initialBottlenecks[0]?.deliverableCode ?? initialDeliverables[0]?.code ?? null,
   );
@@ -454,6 +714,7 @@ export function App({
           initialCustodyByDeliverable,
           initialUtilityGrids,
           initialWeather,
+          initialVisas,
         ),
   );
 
@@ -466,6 +727,7 @@ export function App({
     strataNames: ['L-1', 'L0', 'L+1', 'L+2'],
     citizenCount: initialCitizens.length,
     deliverableCount: initialDeliverables.length,
+    boulevardShowroomCount: initialShowrooms.length,
     highlightedBottleneckCodes: initialBottlenecks.map((b) => b.deliverableCode),
     decorativeOpacity: 1,
     estimatedDrawCalls: 0,
@@ -518,6 +780,24 @@ export function App({
     setSceneSummary(worldController.getSceneStateSummary());
     setTransitTargets(worldController.getTransitTargets());
   }, [worldController, deliverables]);
+
+  // Sync published Blueprint Boulevard Showroom kiosks onto the 3D scene.
+  useEffect(() => {
+    if (!worldController) {
+      return;
+    }
+    worldController.syncBoulevardShowrooms(
+      showrooms.map((s, idx) => ({
+        slug: s.slug,
+        title: s.title,
+        domain: s.domain,
+        parcelCode: s.parcelCode ?? `BLVD-0${idx + 1}`,
+        footTrafficScore: s.footTrafficScore ?? 50,
+      })),
+    );
+    setSceneSummary(worldController.getSceneStateSummary());
+    setTransitTargets(worldController.getTransitTargets());
+  }, [worldController, showrooms]);
 
   useEffect(() => {
     if (!worldController) {
@@ -704,6 +984,29 @@ export function App({
           setSceneSummary(worldController.getSceneStateSummary());
           setTransitTargets(worldController.getTransitTargets());
           break;
+        case 'citizen_collar_alert':
+        case 'citizenCollarAlert':
+          worldController.setCitizenCollarIndicator(frame.occupantId, frame.indicator);
+          setCitizens((prev) =>
+            prev.map((c) =>
+              c.occupantId === frame.occupantId
+                ? { ...c, collarIndicator: frame.indicator }
+                : c,
+            ),
+          );
+          setLastActionStatus(`Collar alert ${frame.indicator} on ${frame.occupantId}`);
+          break;
+        case 'embassy_visa_presence':
+          worldController.setCitizenCollarIndicator(frame.occupantId, frame.indicator);
+          setCitizens((prev) =>
+            prev.map((c) =>
+              c.occupantId === frame.occupantId
+                ? { ...c, collarIndicator: frame.indicator, visitingVisaId: frame.visaId }
+                : c,
+            ),
+          );
+          setLastActionStatus(`Embassy visa ${frame.status} for ${frame.occupantId}`);
+          break;
         default:
           break;
       }
@@ -728,10 +1031,17 @@ export function App({
         return;
       }
 
-      if (event.key === 'Escape' && paletteOpen) {
-        event.preventDefault();
-        setPaletteOpen(false);
-        return;
+      if (event.key === 'Escape') {
+        if (paletteOpen) {
+          event.preventDefault();
+          setPaletteOpen(false);
+          return;
+        }
+        if (activeOverlay !== 'NONE') {
+          event.preventDefault();
+          setActiveOverlay('NONE');
+          return;
+        }
       }
 
       if (
@@ -750,7 +1060,7 @@ export function App({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [paletteOpen]);
+  }, [paletteOpen, activeOverlay]);
 
   const handleSelectTransitTarget = useCallback(
     (target: TransitJumpTarget): void => {
@@ -762,12 +1072,96 @@ export function App({
         setSelectedDeliverableCode(target.id);
       } else if (target.kind === 'CITIZEN') {
         setSelectedCitizenId(target.id);
+      } else if (showrooms.some((s) => s.slug === target.id)) {
+        setSelectedShowroomSlug(target.id);
       }
       setLastActionStatus(`Teleported focus to ${target.label}`);
       setPaletteOpen(false);
     },
-    [worldController],
+    [worldController, showrooms],
   );
+
+  const handleRevokeVisaById = useCallback(
+    (visaId: string): void => {
+      const targetVisa = visas.find((v) => v.id === visaId);
+      const revokedAtMs = Date.now();
+      setVisas((prev) =>
+        prev.map((v) =>
+          v.id === visaId ? { ...v, status: 'REVOKED', revokedAtMs } : v,
+        ),
+      );
+      if (targetVisa) {
+        worldController?.setCitizenCollarIndicator(targetVisa.botOccupantId, 'NONE');
+        setCitizens((prev) =>
+          prev.map((c) =>
+            c.occupantId === targetVisa.botOccupantId
+              ? { ...c, collarIndicator: 'NONE' }
+              : c,
+          ),
+        );
+        const updatedVisaStream = buildJointVentureVisaSurface(
+          'surf-jv-northstar',
+          { ...targetVisa, status: 'REVOKED', revokedAtMs },
+          'Acme x Northstar Embassy Plot',
+        );
+        setEnvelopes((prev) => [...prev, ...updatedVisaStream]);
+      }
+      setLastActionStatus(`Revoked work visa ${visaId}`);
+    },
+    [visas, worldController],
+  );
+
+  const handleVoteProposal = useCallback(
+    (proposalId: string, choice: 'FOR' | 'AGAINST'): void => {
+      setVoteTallies((prev) => {
+        const current = prev[proposalId] ?? { forVotes: 0, againstVotes: 0 };
+        return {
+          ...prev,
+          [proposalId]: {
+            forVotes: current.forVotes + (choice === 'FOR' ? 1 : 0),
+            againstVotes: current.againstVotes + (choice === 'AGAINST' ? 1 : 0),
+          },
+        };
+      });
+      setLastActionStatus(`Recorded ${choice} vote on ${proposalId}`);
+    },
+    [],
+  );
+
+  const handleMoveCrmStage = useCallback((input: KanbanMoveStageInput): void => {
+    setCrmBoard((prev) => {
+      let moved: CrmOpportunity | null = null;
+      let sourceStage: CrmPipelineStage | null = null;
+
+      for (const stage of Object.keys(prev) as CrmPipelineStage[]) {
+        const found = prev[stage].find((o) => o.id === input.opportunityId);
+        if (found) {
+          if (found.version !== input.expectedVersion) {
+            return prev;
+          }
+          moved = {
+            ...found,
+            stage: input.toStage,
+            version: found.version + 1,
+            updatedAtMs: Date.now(),
+          };
+          sourceStage = stage;
+          break;
+        }
+      }
+
+      if (!moved || !sourceStage || sourceStage === input.toStage) {
+        return prev;
+      }
+
+      return {
+        ...prev,
+        [sourceStage]: prev[sourceStage].filter((o) => o.id !== input.opportunityId),
+        [input.toStage]: [...prev[input.toStage], moved],
+      };
+    });
+    setLastActionStatus(`Moved deal ${input.opportunityId} to ${input.toStage}`);
+  }, []);
 
   const handleA2uiAction = useCallback(
     (action: A2uiSurfaceActionEvent): void => {
@@ -833,9 +1227,58 @@ export function App({
         }
       }
 
+      if (
+        action.actionId === 'approve_gate_request' ||
+        action.actionId === 'reject_gate_request' ||
+        action.actionId === 'approve_gate'
+      ) {
+        const approved = action.actionId !== 'reject_gate_request';
+        worldController?.setCitizenCollarIndicator('bot-steward-1', 'NONE');
+        setCitizens((prev) =>
+          prev.map((c) =>
+            c.occupantId === 'bot-steward-1' ? { ...c, collarIndicator: 'NONE' } : c,
+          ),
+        );
+        const updatedGateStream = buildApprovalGateSurface(action.surfaceId, {
+          ...DEFAULT_APPROVAL_REQUEST,
+          status: approved ? 'APPROVED' : 'REJECTED',
+          decidedByHumanId: 'human-founder-1',
+          decidedAtMs: Date.now(),
+        });
+        setEnvelopes((prev) => [...prev, ...updatedGateStream]);
+        setLastActionStatus(
+          approved
+            ? 'Human approved HTTP 403 gate for DLV-408'
+            : 'Human rejected HTTP 403 gate for DLV-408',
+        );
+        return;
+      }
+
+      if (action.actionId === 'revoke_work_visa') {
+        const visaId =
+          typeof action.payload?.visaId === 'string'
+            ? action.payload.visaId
+            : (visas[0]?.id ?? 'visa-9');
+        handleRevokeVisaById(visaId);
+        return;
+      }
+
+      if (action.actionId === 'promote_winning_variant') {
+        setLastActionStatus('Promoted winning Variant B to 100% Boulevard traffic');
+        return;
+      }
+
       setLastActionStatus(`Dispatched ${action.actionId} on ${action.surfaceId}`);
     },
-    [onUserAction, selectedDeliverableCode, deliverables, custodyByCode],
+    [
+      onUserAction,
+      selectedDeliverableCode,
+      deliverables,
+      custodyByCode,
+      worldController,
+      visas,
+      handleRevokeVisaById,
+    ],
   );
 
   const weatherMeta = WEATHER_DISPLAY[weather];
@@ -1047,6 +1490,98 @@ export function App({
 
           <button
             type="button"
+            data-testid="open-city-hall-btn"
+            onClick={() =>
+              setActiveOverlay((prev) => (prev === 'CITY_HALL' ? 'NONE' : 'CITY_HALL'))
+            }
+            style={{
+              fontSize: 11,
+              fontWeight: 600,
+              padding: '5px 10px',
+              borderRadius: 7,
+              cursor: 'pointer',
+              backgroundColor:
+                activeOverlay === 'CITY_HALL'
+                  ? 'rgba(20, 184, 166, 0.28)'
+                  : 'rgba(20, 184, 166, 0.14)',
+              color: '#5eead4',
+              border: '1px solid rgba(20, 184, 166, 0.45)',
+            }}
+          >
+            City Hall & Treaties
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-flow-builder-btn"
+            onClick={() =>
+              setActiveOverlay((prev) => (prev === 'FLOW_BUILDER' ? 'NONE' : 'FLOW_BUILDER'))
+            }
+            style={{
+              fontSize: 11,
+              fontWeight: 600,
+              padding: '5px 10px',
+              borderRadius: 7,
+              cursor: 'pointer',
+              backgroundColor:
+                activeOverlay === 'FLOW_BUILDER'
+                  ? 'rgba(139, 92, 246, 0.28)'
+                  : 'rgba(139, 92, 246, 0.14)',
+              color: '#d8b4fe',
+              border: '1px solid rgba(139, 92, 246, 0.45)',
+            }}
+          >
+            Flow Builder
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-boulevard-btn"
+            onClick={() =>
+              setActiveOverlay((prev) => (prev === 'BOULEVARD' ? 'NONE' : 'BOULEVARD'))
+            }
+            style={{
+              fontSize: 11,
+              fontWeight: 600,
+              padding: '5px 10px',
+              borderRadius: 7,
+              cursor: 'pointer',
+              backgroundColor:
+                activeOverlay === 'BOULEVARD'
+                  ? 'rgba(6, 182, 212, 0.28)'
+                  : 'rgba(6, 182, 212, 0.14)',
+              color: '#67e8f9',
+              border: '1px solid rgba(6, 182, 212, 0.45)',
+            }}
+          >
+            Boulevard
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-crm-btn"
+            onClick={() =>
+              setActiveOverlay((prev) => (prev === 'CRM' ? 'NONE' : 'CRM'))
+            }
+            style={{
+              fontSize: 11,
+              fontWeight: 600,
+              padding: '5px 10px',
+              borderRadius: 7,
+              cursor: 'pointer',
+              backgroundColor:
+                activeOverlay === 'CRM'
+                  ? 'rgba(16, 185, 129, 0.28)'
+                  : 'rgba(16, 185, 129, 0.14)',
+              color: '#6ee7b7',
+              border: '1px solid rgba(16, 185, 129, 0.45)',
+            }}
+          >
+            Kanban CRM
+          </button>
+
+          <button
+            type="button"
             onClick={() => setPaletteOpen(true)}
             style={{
               fontSize: 11,
@@ -1151,6 +1686,7 @@ export function App({
               <span>Cam: {sceneSummary.activeCameraType}</span>
               <span>Citizens: {sceneSummary.citizenCount}</span>
               <span>Capsules: {sceneSummary.deliverableCount}</span>
+              <span>Showrooms: {sceneSummary.boulevardShowroomCount}</span>
               <span>
                 Draw Calls: {sceneSummary.estimatedDrawCalls}/150
               </span>
@@ -1259,6 +1795,310 @@ export function App({
         onSelect={handleSelectTransitTarget}
         onClose={() => setPaletteOpen(false)}
       />
+
+      {/* City Hall & Treaties Slide-Over Drawer */}
+      <CityHallTreatyDrawer
+        open={activeOverlay === 'CITY_HALL'}
+        creditsBalance={creditsBalance}
+        visas={visas}
+        proposals={proposals}
+        voteTallies={voteTallies}
+        onVote={handleVoteProposal}
+        onRevokeVisa={handleRevokeVisaById}
+        onSubmitProposal={(input) => {
+          const id = `prop-${Date.now()}`;
+          setProposals((prev) => [
+            {
+              id,
+              proposerOccupantId: 'human-founder-1',
+              proposerKind: 'HUMAN_USER',
+              proposerWorkspaceId: 'ws-acme',
+              category: input.category,
+              title: input.title,
+              description: input.description,
+              status: 'OPEN',
+              createdAtMs: Date.now(),
+            },
+            ...prev,
+          ]);
+          setLastActionStatus(`Submitted City Hall proposal: ${input.title}`);
+        }}
+        onClose={() => setActiveOverlay('NONE')}
+      />
+
+      {/* Unified FlowBlueprintBuilder Modal */}
+      {activeOverlay === 'FLOW_BUILDER' ? (
+        <div
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setActiveOverlay('NONE');
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 45,
+            backgroundColor: 'rgba(2, 6, 23, 0.78)',
+            backdropFilter: 'blur(6px)',
+            padding: 24,
+            overflowY: 'auto',
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'center',
+          }}
+        >
+          <div style={{ width: 'min(1100px, 96vw)' }}>
+            <FlowBlueprintBuilder
+              initialBlueprint={activeBlueprint}
+              onSaveBlueprint={(bp) => {
+                setActiveBlueprint(bp);
+                setLastActionStatus(`Saved blueprint ${bp.slug} (${bp.domain})`);
+              }}
+              onCreateVariantB={(bp) => {
+                setActiveBlueprint({ ...bp, semver: `${bp.semver}` });
+                const variantStream = buildFlowExperimentSurface(
+                  `surf-exp-${bp.slug}`,
+                  {
+                    blueprintId: bp.id,
+                    title: `${bp.title} — Variant B Experiment`,
+                    domain: bp.domain,
+                    recommendation: 'COLLECTING_SAMPLE',
+                    confidence01: 0.52,
+                    variants: [
+                      {
+                        variantId: 'var-a',
+                        name: 'Control A',
+                        sampleSize: 10,
+                        funnelMetrics: { cvr: 0.14, aovCents: 49900 },
+                        processMetrics: {
+                          meanCycleTimeMs: 40 * 60_000,
+                          meanQueueWaitMs: 8 * 60_000,
+                          reworkRate: 0.12,
+                          slaHitRate: 0.8,
+                        },
+                      },
+                      {
+                        variantId: 'var-b',
+                        name: `${bp.title} Variant B`,
+                        sampleSize: 10,
+                        funnelMetrics: { cvr: 0.21, aovCents: 54900 },
+                        processMetrics: {
+                          meanCycleTimeMs: 22 * 60_000,
+                          meanQueueWaitMs: 2 * 60_000,
+                          reworkRate: 0.03,
+                          slaHitRate: 0.96,
+                        },
+                      },
+                    ],
+                  },
+                );
+                setEnvelopes((prev) => [...prev, ...variantStream]);
+                setLastActionStatus(`Cloned Variant B for ${bp.slug}`);
+              }}
+              onPublishShowroom={(bp) => {
+                setActiveBlueprint(bp);
+                setShowrooms((prev) => {
+                  const existingIdx = prev.findIndex((s) => s.slug === bp.slug);
+                  const nextShowroom: BoulevardShowroomSpec = {
+                    slug: bp.slug,
+                    title: bp.title,
+                    domain: bp.domain,
+                    parcelCode:
+                      existingIdx >= 0
+                        ? prev[existingIdx].parcelCode
+                        : `BLVD-0${prev.length + 1}`,
+                    footTrafficScore:
+                      existingIdx >= 0 ? prev[existingIdx].footTrafficScore : 65,
+                    hireEscrowCredits: 500,
+                    semver: bp.semver,
+                    slaTargetMs: bp.slaTargetMs,
+                  };
+                  if (existingIdx >= 0) {
+                    return prev.map((s, idx) =>
+                      idx === existingIdx ? nextShowroom : s,
+                    );
+                  }
+                  return [...prev, nextShowroom];
+                });
+                setSelectedShowroomSlug(bp.slug);
+                setLastActionStatus(`Published ${bp.slug} to Blueprint Boulevard`);
+              }}
+              onClose={() => setActiveOverlay('NONE')}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {/* Blueprint Boulevard Showroom Modal */}
+      {activeOverlay === 'BOULEVARD' ? (
+        <div
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setActiveOverlay('NONE');
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 45,
+            backgroundColor: 'rgba(2, 6, 23, 0.78)',
+            backdropFilter: 'blur(6px)',
+            padding: 24,
+            overflowY: 'auto',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <div style={{ width: 'min(760px, 95vw)' }}>
+            <BoulevardShowroomModal
+              showroom={
+                showrooms.find((s) => s.slug === selectedShowroomSlug) ??
+                showrooms[0]
+              }
+              availableShowrooms={showrooms}
+              onSelectShowroom={(slug) => {
+                setSelectedShowroomSlug(slug);
+                worldController?.focusTarget(slug);
+              }}
+              onSimulateSop={(s) =>
+                setLastActionStatus(`Simulated SOP sandbox for ${s.slug}`)
+              }
+              onForkBlueprint={(s) => {
+                setActiveBlueprint({
+                  id: `bp-fork-${Date.now()}`,
+                  workspaceId: 'ws-acme',
+                  domain: s.domain,
+                  slug: `${s.slug}-remix`,
+                  title: `${s.title} (Remix)`,
+                  semver: '1.0.0',
+                  slaTargetMs: s.slaTargetMs ?? 86_400_000,
+                  nodes: [
+                    {
+                      id: 'n1',
+                      kind:
+                        s.domain === 'SALES_FUNNEL'
+                          ? 'LANDING_HERO'
+                          : 'SOP_INTAKE_FORM',
+                      blockType:
+                        s.domain === 'SALES_FUNNEL'
+                          ? 'HeroBlock@1.0.0'
+                          : 'SopIntakeBlock@1.0.0',
+                      label: 'Forked Entry Stage',
+                      props: {},
+                    },
+                  ],
+                  edges: [],
+                  status: 'DRAFT',
+                  createdAtMs: Date.now(),
+                });
+                setActiveOverlay('FLOW_BUILDER');
+                setLastActionStatus(`Forked ${s.slug} into Flow Blueprint Builder`);
+              }}
+              onHireSquadEscrow={(s) => {
+                if (creditsBalance.availableUnits < s.hireEscrowCredits) {
+                  setLastActionStatus('Insufficient Workspace Credits for escrow hire');
+                  return;
+                }
+                const nowMs = Date.now();
+                const code = `DLV-BLV-${String(nowMs).slice(-4)}`;
+                setCreditsBalance((prev) => ({
+                  availableUnits: prev.availableUnits - s.hireEscrowCredits,
+                  heldEscrowUnits: prev.heldEscrowUnits + s.hireEscrowCredits,
+                }));
+                const newDlv: DeliverableRecord = {
+                  id: `dlv-${nowMs}`,
+                  workspaceId: 'ws-acme',
+                  code,
+                  title: `${s.title} Squad Run`,
+                  stage: 'IN_PRODUCTION',
+                  stageEnteredAtMs: nowMs,
+                  createdAtMs: nowMs,
+                };
+                setDeliverables((prev) => [...prev, newDlv]);
+                setEnvelopes((prev) => [
+                  ...prev,
+                  ...buildDeliverablePassportSurface(`surf-${code.toLowerCase()}`, newDlv, []),
+                ]);
+                setCrmBoard((prev) => ({
+                  ...prev,
+                  FULFILLMENT_ACTIVE: [
+                    ...prev.FULFILLMENT_ACTIVE,
+                    {
+                      id: `opp-${nowMs}`,
+                      workspaceId: 'ws-acme',
+                      contactId: 'c-boulevard',
+                      title: `${s.title} (Escrow Squad)`,
+                      stage: 'FULFILLMENT_ACTIVE',
+                      valueCents: s.hireEscrowCredits * 100,
+                      blueprintId: s.slug,
+                      linkedDeliverableCode: code,
+                      version: 1,
+                      updatedAtMs: nowMs,
+                    },
+                  ],
+                }));
+                setLastActionStatus(
+                  `Escrowed ${s.hireEscrowCredits} Credits & spawned ${code}`,
+                );
+              }}
+              onClose={() => setActiveOverlay('NONE')}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {/* Closed-Loop Kanban CRM Board Modal */}
+      {activeOverlay === 'CRM' ? (
+        <div
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setActiveOverlay('NONE');
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 45,
+            backgroundColor: 'rgba(2, 6, 23, 0.78)',
+            backdropFilter: 'blur(6px)',
+            padding: 20,
+            overflowY: 'auto',
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'center',
+          }}
+        >
+          <div style={{ width: 'min(1320px, 97vw)' }}>
+            <KanbanCrmBoard
+              board={crmBoard}
+              onMoveStage={handleMoveCrmStage}
+              onInspectDeliverable={(code) => {
+                setSelectedDeliverableCode(code);
+                worldController?.focusTarget(code);
+                setActiveOverlay('NONE');
+                setViewMode('WORKSTATION');
+              }}
+              onCreateOpportunity={(input) => {
+                const nowMs = Date.now();
+                const opp: CrmOpportunity = {
+                  id: `opp-${nowMs}`,
+                  workspaceId: 'ws-acme',
+                  contactId: `c-${nowMs}`,
+                  title: input.title,
+                  stage: input.stage,
+                  valueCents: input.valueCents,
+                  version: 1,
+                  updatedAtMs: nowMs,
+                };
+                setCrmBoard((prev) => ({
+                  ...prev,
+                  [input.stage]: [...prev[input.stage], opp],
+                }));
+                setLastActionStatus(`Created CRM deal: ${input.title}`);
+              }}
+              onClose={() => setActiveOverlay('NONE')}
+            />
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

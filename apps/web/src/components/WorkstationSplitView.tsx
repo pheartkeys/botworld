@@ -13,7 +13,7 @@ import {
   formatStageLabel,
   type A2uiSurfaceActionEvent,
 } from '../a2ui/A2uiSurfaceRenderer.js';
-import { buildCitizenAvatarGroup } from '../world/pets-geometry.js';
+import { buildCitizenAvatarGroup, setCitizenCollarAlert } from '../world/pets-geometry.js';
 import { canInitializeWebGL, disposeObjectSubtree } from '../world/webgl-support.js';
 
 export interface WorkstationSplitViewProps {
@@ -76,6 +76,7 @@ function CitizenDeskMiniViewport({
 }): React.JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const avatarSlotRef = useRef<THREE.Group | null>(null);
+  const avatarGroupRef = useRef<THREE.Group | null>(null);
   const [webglActive, setWebglActive] = useState(false);
 
   const avatarSpec = useMemo(() => resolveAvatarForDesk(citizen), [citizen]);
@@ -156,19 +157,31 @@ function CitizenDeskMiniViewport({
     };
   }, []);
 
-  // Swap only the floating-head avatar mesh when the selected citizen changes.
+  // Swap only the floating-head avatar mesh when the selected citizen avatar spec changes.
   useEffect(() => {
     const slot = avatarSlotRef.current;
     if (!slot) {
       return;
     }
     const avatarGroup = buildCitizenAvatarGroup(avatarSpec);
+    avatarGroupRef.current = avatarGroup;
+    setCitizenCollarAlert(avatarGroup, citizen.collarIndicator ?? 'NONE');
     slot.add(avatarGroup);
     return () => {
+      if (avatarGroupRef.current === avatarGroup) {
+        avatarGroupRef.current = null;
+      }
       slot.remove(avatarGroup);
       disposeObjectSubtree(avatarGroup);
     };
   }, [avatarSpec]);
+
+  // Update collar beacon state in-place without rebuilding the avatar mesh.
+  useEffect(() => {
+    if (avatarGroupRef.current) {
+      setCitizenCollarAlert(avatarGroupRef.current, citizen.collarIndicator ?? 'NONE');
+    }
+  }, [citizen.collarIndicator]);
 
   return (
     <div
@@ -479,7 +492,38 @@ export function WorkstationSplitView({
                       >
                         {citizen.displayName}
                       </div>
-                      <div style={{ fontSize: 10, color: '#94a3b8' }}>{citizen.kind}</div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 10, color: '#94a3b8' }}>{citizen.kind}</span>
+                        {citizen.collarIndicator === 'AMBER_QUESTION_403' ? (
+                          <span
+                            style={{
+                              fontSize: 9,
+                              fontWeight: 700,
+                              padding: '1px 5px',
+                              borderRadius: 999,
+                              backgroundColor: 'rgba(245, 158, 11, 0.2)',
+                              color: '#fcd34d',
+                              border: '1px solid rgba(245, 158, 11, 0.45)',
+                            }}
+                          >
+                            403 Gate
+                          </span>
+                        ) : citizen.collarIndicator === 'VISA_TEAL_GEM' ? (
+                          <span
+                            style={{
+                              fontSize: 9,
+                              fontWeight: 700,
+                              padding: '1px 5px',
+                              borderRadius: 999,
+                              backgroundColor: 'rgba(20, 184, 166, 0.2)',
+                              color: '#5eead4',
+                              border: '1px solid rgba(20, 184, 166, 0.45)',
+                            }}
+                          >
+                            Work Visa
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                     <span
                       style={{
