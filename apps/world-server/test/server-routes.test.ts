@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { validateA2uiEnvelope } from '@botworld/a2ui';
+import { ServerWorldFrameSchema, type ServerWorldFrame } from '@botworld/shared';
 import {
   createDbPool,
   runMigrations,
@@ -753,5 +754,347 @@ describe('Grand Central /mcp & Human-Only 403 Approval Gate', () => {
     });
 
     await app.close();
+  });
+
+  it('broadcasts_civic_tick_and_mcp_plaza_move_frames_to_ws_world_with_hq_isolation_and_human_avatar_fallback', async () => {
+    const app = await buildWorldServer({
+      mode: 'memory-test',
+      civicTickIntervalMs: 30,
+    });
+    app.world.simulationEngine.syncDeliverables(
+      [{ code: 'DLV-PRIVATE-77', stage: 'POLICY_OR_HUMAN_REVIEW' }],
+      [
+        {
+          deliverableCode: 'DLV-PRIVATE-77',
+          stage: 'POLICY_OR_HUMAN_REVIEW',
+          queueWaitMs: 720_000,
+        },
+      ],
+    );
+
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const wsUrl = `${address.replace(/^http/, 'ws')}/ws/world`;
+
+    const connectClient = async () => {
+      const ws = new WebSocket(wsUrl);
+      const pending: ServerWorldFrame[] = [];
+      const waiters: Array<{
+        predicate: (frame: ServerWorldFrame) => boolean;
+        resolve: (frame: ServerWorldFrame) => void;
+        timer: ReturnType<typeof setTimeout>;
+      }> = [];
+
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener('open', () => resolve(), { once: true });
+        ws.addEventListener('error', () => reject(new Error('WS connect failed')), {
+          once: true,
+        });
+      });
+
+      ws.addEventListener('message', (event) => {
+        const parsed = ServerWorldFrameSchema.parse(JSON.parse(String(event.data)));
+        const idx = waiters.findIndex((w) => w.predicate(parsed));
+        if (idx >= 0) {
+          const [waiter] = waiters.splice(idx, 1);
+          clearTimeout(waiter.timer);
+          waiter.resolve(parsed);
+          return;
+        }
+        pending.push(parsed);
+      });
+
+      const nextFrame = (
+        predicate: (frame: ServerWorldFrame) => boolean,
+        timeoutMs = 2_000,
+      ): Promise<ServerWorldFrame> => {
+        const idx = pending.findIndex(predicate);
+        if (idx >= 0) {
+          return Promise.resolve(pending.splice(idx, 1)[0]);
+        }
+        return new Promise<ServerWorldFrame>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            const wIdx = waiters.findIndex((w) => w.resolve === resolve);
+            if (wIdx >= 0) waiters.splice(wIdx, 1);
+            reject(new Error(`Timed out waiting for ServerWorldFrame after ${timeoutMs}ms`));
+          }, timeoutMs);
+          waiters.push({ predicate, resolve, timer });
+        });
+      };
+
+      const close = (): Promise<void> =>
+        new Promise<void>((resolve) => {
+          if (ws.readyState === ws.CLOSED) {
+            resolve();
+            return;
+          }
+          ws.addEventListener('close', () => resolve(), { once: true });
+          ws.close();
+        });
+
+      return { ws, nextFrame, close };
+    };
+
+    const plazaClient = await connectClient();
+    const hqClient = await connectClient();
+
+    try {
+      // HUMAN_USER joining without avatar keeps avatar undefined
+      plazaClient.ws.send(
+        JSON.stringify({
+          type: 'join_shard',
+          occupantId: 'human-ws-1',
+          displayName: 'Founder WS',
+          kind: 'HUMAN_USER',
+          preferredShardId: 'plaza:1',
+          x: 0,
+          y: 0,
+          z: 0,
+          rotY: 0,
+        }),
+      );
+      const plazaSnap = await plazaClient.nextFrame((f) => f.type === 'shard_snapshot');
+      expect(plazaSnap.type).toBe('shard_snapshot');
+      if (plazaSnap.type === 'shard_snapshot') {
+        expect(plazaSnap.shardId).toBe('plaza:1');
+        expect(
+          plazaSnap.occupants.find((o) => o.occupantId === 'human-ws-1')?.avatar,
+        ).toBeUndefined();
+      }
+
+      hqClient.ws.send(
+        JSON.stringify({
+          type: 'join_shard',
+          occupantId: 'hq-bot-1',
+          displayName: 'HQ Steward',
+          kind: 'WORKSPACE_BOT',
+          workspaceId: 'ws-alpha',
+          preferredShardId: 'hq:ws-alpha',
+          x: 1,
+          y: 0,
+          z: 1,
+          rotY: 0,
+        }),
+      );
+      const hqSnap = await hqClient.nextFrame((f) => f.type === 'shard_snapshot');
+      expect(hqSnap.type === 'shard_snapshot' && hqSnap.shardId).toBe('hq:ws-alpha');
+
+      // Public plaza subscribers get civic_tick with scrubbed capsules/bottlenecks; hq:* gets full tick
+      const plazaTick = await plazaClient.nextFrame((f) => f.type === 'civic_tick');
+      expect(plazaTick.type).toBe('civic_tick');
+      if (plazaTick.type === 'civic_tick') {
+        expect(plazaTick.metroTrams.length).toBeGreaterThan(0);
+        expect(plazaTick.capsules).toEqual([]);
+        expect(plazaTick.bottlenecks).toEqual([]);
+      }
+
+      const hqTick = await hqClient.nextFrame((f) => f.type === 'civic_tick');
+      expect(hqTick.type).toBe('civic_tick');
+      if (hqTick.type === 'civic_tick') {
+        expect(hqTick.capsules.map((c) => c.deliverableCode)).toContain('DLV-PRIVATE-77');
+        expect(hqTick.bottlenecks.map((b) => b.deliverableCode)).toContain('DLV-PRIVATE-77');
+      }
+
+      // POST /mcp plaza.move -> citizen_joined, citizen_moved, and cross-shard citizen_left/citizen_joined
+      const mcpBotToken = app.world.issueAgentSessionToken({
+        occupantId: 'mcp-live-bot',
+        kind: 'FREE_AGENT_BOT',
+        displayName: 'MCP Live Bot',
+      });
+
+      const firstMove = await app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { authorization: `Bearer ${mcpBotToken}` },
+        payload: {
+          jsonrpc: '2.0',
+          id: 'mcp-join',
+          method: 'tools/call',
+          params: {
+            name: 'plaza.move',
+            arguments: { shardId: 'plaza:1', x: 9, y: 0, z: -4, rotY: 0.5 },
+          },
+        },
+      });
+      expect(firstMove.statusCode).toBe(200);
+
+      const joinedFrame = await plazaClient.nextFrame(
+        (f) => f.type === 'citizen_joined' && f.citizen.occupantId === 'mcp-live-bot',
+      );
+      expect(joinedFrame).toMatchObject({
+        type: 'citizen_joined',
+        shardId: 'plaza:1',
+        citizen: {
+          occupantId: 'mcp-live-bot',
+          x: 9,
+          z: -4,
+        },
+      });
+
+      const secondMove = await app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { authorization: `Bearer ${mcpBotToken}` },
+        payload: {
+          jsonrpc: '2.0',
+          id: 'mcp-step',
+          method: 'tools/call',
+          params: {
+            name: 'plaza.move',
+            arguments: { x: 14, y: 0, z: 6, rotY: 1.2, stratum: 'L+1' },
+          },
+        },
+      });
+      expect(secondMove.statusCode).toBe(200);
+
+      const movedFrame = await plazaClient.nextFrame(
+        (f) => f.type === 'citizen_moved' && f.occupantId === 'mcp-live-bot',
+      );
+      expect(movedFrame).toEqual({
+        type: 'citizen_moved',
+        shardId: 'plaza:1',
+        occupantId: 'mcp-live-bot',
+        x: 14,
+        y: 0,
+        z: 6,
+        rotY: 1.2,
+        stratum: 'L+1',
+      });
+
+      const crossShardMove = await app.inject({
+        method: 'POST',
+        url: '/mcp',
+        headers: { authorization: `Bearer ${mcpBotToken}` },
+        payload: {
+          jsonrpc: '2.0',
+          id: 'mcp-teleport',
+          method: 'tools/call',
+          params: {
+            name: 'plaza.move',
+            arguments: { shardId: 'hq:ws-alpha', x: 3, y: 0, z: 4, rotY: 0 },
+          },
+        },
+      });
+      expect(crossShardMove.statusCode).toBe(200);
+
+      const leftPlaza = await plazaClient.nextFrame(
+        (f) => f.type === 'citizen_left' && f.occupantId === 'mcp-live-bot',
+      );
+      expect(leftPlaza).toEqual({
+        type: 'citizen_left',
+        shardId: 'plaza:1',
+        occupantId: 'mcp-live-bot',
+      });
+
+      const joinedHq = await hqClient.nextFrame(
+        (f) => f.type === 'citizen_joined' && f.citizen.occupantId === 'mcp-live-bot',
+      );
+      expect(joinedHq).toMatchObject({
+        type: 'citizen_joined',
+        shardId: 'hq:ws-alpha',
+        citizen: {
+          occupantId: 'mcp-live-bot',
+          x: 3,
+          z: 4,
+        },
+      });
+    } finally {
+      await plazaClient.close();
+      await hqClient.close();
+      await app.close();
+    }
+  });
+
+  it('computes_current_stage_isBottlenecked_on_deliverable_passport_route_and_mcp_inspect', async () => {
+    const pool = createDbPool('pglite://memory');
+    await runMigrations(pool);
+    const wsId = '12121212-1212-4121-8121-121212121212';
+    let currentTimeMs = 10_000;
+
+    const app = await buildWorldServer({
+      mode: 'memory-test',
+      dbPool: pool,
+      nowMs: () => currentTimeMs,
+    });
+
+    await app.world.ensureDbMigrated();
+    await withTenantContext(pool, { workspaceId: wsId }, async (tx) => {
+      await app.world.deliverableLifecycle.spawnDeliverable(tx, {
+        code: 'DLV-DWELL-1',
+        title: 'Current Stage Dwell Test',
+        actorOccupantId: 'bot-1',
+        nowMs: 10_000,
+      });
+      // Advance after 660_000ms wait so custody history records a historical bottleneck
+      await app.world.deliverableLifecycle.advanceStage(tx, {
+        deliverableCode: 'DLV-DWELL-1',
+        toStage: 'IN_PRODUCTION',
+        actorOccupantId: 'bot-1',
+        actorWorkspaceId: wsId,
+        activeCycleMs: 10_000,
+        utilityUnits: 1,
+        nowMs: 670_000,
+      });
+    });
+
+    const token = app.world.issueAgentSessionToken({
+      occupantId: 'bot-1',
+      workspaceId: wsId,
+    });
+
+    const extractIsBottlenecked = (envelopes: Array<{ type: string; components?: Array<{ props?: Record<string, unknown> }> }>) => {
+      const surface = envelopes.find((e) => e.type === 'surfaceUpdate');
+      return surface?.components?.[0]?.props?.isBottlenecked;
+    };
+
+    // 1. Freshly in IN_PRODUCTION (dwell = 10_000ms) -> isBottlenecked=false despite historical queueWaitMs=650_000
+    currentTimeMs = 680_000;
+    const freshPassport = await app.inject({
+      method: 'GET',
+      url: '/api/deliverables/DLV-DWELL-1/passport',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(freshPassport.statusCode).toBe(200);
+    expect(extractIsBottlenecked(freshPassport.json().envelopes)).toBe(false);
+
+    const freshMcp = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${token}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 'inspect-fresh',
+        method: 'tools/call',
+        params: { name: 'deliverables.inspect', arguments: { code: 'DLV-DWELL-1' } },
+      },
+    });
+    expect(freshMcp.statusCode).toBe(200);
+    expect(extractIsBottlenecked(freshMcp.json().result.structuredContent.envelopes)).toBe(false);
+
+    // 2. Dwell exceeds 10m threshold (600_001ms) -> both /passport and deliverables.inspect flip to true
+    currentTimeMs = 1_270_001;
+    const stalledPassport = await app.inject({
+      method: 'GET',
+      url: '/api/deliverables/DLV-DWELL-1/passport',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(stalledPassport.statusCode).toBe(200);
+    expect(extractIsBottlenecked(stalledPassport.json().envelopes)).toBe(true);
+
+    const stalledMcp = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { authorization: `Bearer ${token}` },
+      payload: {
+        jsonrpc: '2.0',
+        id: 'inspect-stalled',
+        method: 'tools/call',
+        params: { name: 'deliverables.inspect', arguments: { code: 'DLV-DWELL-1' } },
+      },
+    });
+    expect(stalledMcp.statusCode).toBe(200);
+    expect(extractIsBottlenecked(stalledMcp.json().result.structuredContent.envelopes)).toBe(true);
+
+    await app.close();
+    await pool.end();
   });
 });

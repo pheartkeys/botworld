@@ -5,9 +5,15 @@ import {
   type ClientWorldFrame,
   type ServerWorldFrame,
 } from '@botworld/shared';
+import type { CivicTickState } from '../civic/simulation-engine.js';
 import type { PlazaShardRouter } from '../presence/shard-router.js';
 
 type WorldSocket = websocket.WebSocket;
+
+export interface WorldWsBroadcaster {
+  broadcastToShard(shardId: string, frame: ServerWorldFrame): void;
+  broadcastCivicTick(tick: CivicTickState): void;
+}
 
 function decodeMessage(rawData: unknown): string {
   if (typeof rawData === 'string') {
@@ -44,7 +50,7 @@ function sendError(socket: WorldSocket, code: string, message: string): void {
 export async function registerWorldWsRoutes(
   app: FastifyInstance,
   router: PlazaShardRouter,
-): Promise<void> {
+): Promise<WorldWsBroadcaster> {
   if (!app.hasPlugin('@fastify/websocket') && !app.hasDecorator('websocketServer')) {
     await app.register(websocket);
   }
@@ -65,6 +71,44 @@ export async function registerWorldWsRoutes(
     for (const peer of subscribers) {
       if (peer !== excludeSocket) {
         sendFrame(peer, frame);
+      }
+    }
+  };
+
+  const broadcastCivicTick = (tick: CivicTickState): void => {
+    const publicTickFrame: ServerWorldFrame = {
+      type: 'civic_tick',
+      serverTimeMs: tick.serverTimeMs,
+      weather: tick.weather,
+      metroTrams: tick.metroTrams,
+      capsules: [],
+      bottlenecks: [],
+    };
+    const hqTickFrame: ServerWorldFrame = {
+      type: 'civic_tick',
+      serverTimeMs: tick.serverTimeMs,
+      weather: tick.weather,
+      metroTrams: tick.metroTrams,
+      capsules: tick.capsules,
+      bottlenecks: tick.bottlenecks,
+    };
+
+    const hqSockets = new Set<WorldSocket>();
+    const publicSockets = new Set<WorldSocket>();
+
+    for (const [shardId, subscribers] of shardSubscribers.entries()) {
+      const target = shardId.startsWith('hq:') ? hqSockets : publicSockets;
+      for (const peer of subscribers) {
+        target.add(peer);
+      }
+    }
+
+    for (const peer of hqSockets) {
+      sendFrame(peer, hqTickFrame);
+    }
+    for (const peer of publicSockets) {
+      if (!hqSockets.has(peer)) {
+        sendFrame(peer, publicTickFrame);
       }
     }
   };
@@ -385,4 +429,11 @@ export async function registerWorldWsRoutes(
       syncSocketSubscriptions(socket);
     });
   });
+
+  return {
+    broadcastToShard(shardId: string, frame: ServerWorldFrame): void {
+      broadcastToShard(shardId, frame);
+    },
+    broadcastCivicTick,
+  };
 }

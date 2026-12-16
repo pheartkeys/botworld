@@ -817,6 +817,7 @@ export function App({
                 action.surfaceId,
                 updatedRecord,
                 updatedHistory,
+                { isBottlenecked: false },
               );
               setEnvelopes((prev) => [...prev, ...replacementStream]);
               setSelectedDeliverableCode(current.code);

@@ -397,6 +397,9 @@ describe('A2UI v1.0 Native Renderer & Tab Workstation Split View', () => {
     fireEvent.keyDown(window, { key: 'Tab' });
     expect(screen.getByText(/Workstation Mode/i)).toBeDefined();
     expect(screen.getAllByTestId('deliverable-passport-surf-dlv-408')).toHaveLength(1);
+    expect(
+      within(screen.getByTestId('deliverable-passport-surf-dlv-408')).getByText('BOTTLENECK'),
+    ).toBeDefined();
 
     const approveButtons = screen.getAllByRole('button', { name: /Approve & Advance/i });
     fireEvent.click(approveButtons[0]);
@@ -407,6 +410,9 @@ describe('A2UI v1.0 Native Renderer & Tab Workstation Split View', () => {
         /In Transit \/ Live/i,
       ).length,
     ).toBeGreaterThan(0);
+    expect(
+      within(screen.getByTestId('deliverable-passport-surf-dlv-408')).queryByText('BOTTLENECK'),
+    ).toBeNull();
     expect(within(screen.getByTestId('workstation-left-pane')).queryByText('BOTTLENECK')).toBeNull();
 
     // Ctrl+K opens TransitPassPalette and Escape closes it

@@ -475,4 +475,75 @@ describe('A2UI v1.0 Wire Envelope & Zero-Wall-of-Text Compiler', () => {
     const elapsedMs = performance.now() - start;
     expect(elapsedMs).toBeLessThan(25);
   });
+
+  it('computes passport isBottlenecked from current stage dwell time, explicit overrides, and terminal stage rules', () => {
+    const baseRecord = {
+      id: 'd-dwell',
+      workspaceId: 'ws-1',
+      code: 'DLV-550',
+      title: 'Dwell Threshold Passport',
+      stage: 'IN_PRODUCTION' as const,
+      stageEnteredAtMs: 1_000_000,
+      createdAtMs: 100_000,
+    };
+    const historicalBottleneckEvents = [
+      {
+        id: 'ev-hist-1',
+        deliverableId: 'd-dwell',
+        workspaceId: 'ws-1',
+        occupantId: 'bot-1',
+        fromStage: 'BRIEFED' as const,
+        toStage: 'IN_PRODUCTION' as const,
+        activeCycleMs: 30_000,
+        queueWaitMs: 900_000,
+        utilityUnits: 2,
+        createdAtMs: 1_000_000,
+      },
+    ];
+
+    const getProps = (stream: ReturnType<typeof buildDeliverablePassportSurface>) => {
+      const surface = stream[0];
+      if (surface.type !== 'surfaceUpdate') {
+        throw new Error('Expected surfaceUpdate');
+      }
+      return surface.components[0].props as { isBottlenecked: boolean };
+    };
+
+    // 1. Historical event queueWaitMs does NOT bottleneck a freshly entered stage when nowMs is supplied
+    const freshStage = buildDeliverablePassportSurface(
+      'surf-550-fresh',
+      baseRecord,
+      historicalBottleneckEvents,
+      { nowMs: 1_600_000 }, // exact threshold boundary: 600_000 > 600_000 is false
+    );
+    expect(getProps(freshStage).isBottlenecked).toBe(false);
+
+    // 2. Exceeding wait threshold in current stage marks isBottlenecked=true even with empty event history
+    const stalledStage = buildDeliverablePassportSurface('surf-550-stalled', baseRecord, [], {
+      nowMs: 1_600_001,
+    });
+    expect(getProps(stalledStage).isBottlenecked).toBe(true);
+
+    // 3. Explicit isBottlenecked option overrides dwell calculation & historical events
+    const clearedExplicit = buildDeliverablePassportSurface(
+      'surf-550-clear',
+      baseRecord,
+      historicalBottleneckEvents,
+      { nowMs: 2_500_000, isBottlenecked: false },
+    );
+    expect(getProps(clearedExplicit).isBottlenecked).toBe(false);
+
+    // 4. ITERATED_OR_ARCHIVED is never bottlenecked regardless of options or history
+    const archivedRecord = {
+      ...baseRecord,
+      stage: 'ITERATED_OR_ARCHIVED' as const,
+    };
+    const archivedPassport = buildDeliverablePassportSurface(
+      'surf-550-archived',
+      archivedRecord,
+      historicalBottleneckEvents,
+      { nowMs: 5_000_000, isBottlenecked: true },
+    );
+    expect(getProps(archivedPassport).isBottlenecked).toBe(false);
+  });
 });

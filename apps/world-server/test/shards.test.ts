@@ -341,6 +341,7 @@ describe('Sharded Crosswalk Plaza Presence Router', () => {
     if (snap200.type === 'shard_snapshot') {
       expect(snap200.shardId).toBe('plaza:1');
       expect(snap200.occupants).toHaveLength(200);
+      expect(snap200.occupants.find((o) => o.occupantId === 'ws-200')?.avatar).toBeUndefined();
     }
 
     // Client #201 requesting plaza:1 spills to plaza:2
@@ -707,5 +708,68 @@ describe('Sharded Crosswalk Plaza Presence Router', () => {
     );
     await new Promise((r) => setTimeout(r, 40));
     expect(router.getOccupant('ws-peer')?.x).toBe(10);
+  });
+
+  it('preserves_undefined_avatar_for_human_and_external_customer_archetypes_when_omitted', () => {
+    const router = new PlazaShardRouter();
+
+    const humanJoined = router.joinPlaza({
+      occupantId: 'human-no-avatar',
+      displayName: 'Human Operator',
+      kind: 'HUMAN_USER',
+      x: 0,
+      y: 0,
+      z: 0,
+      rotY: 0,
+    });
+    const human = humanJoined.occupants.find((o) => o.occupantId === 'human-no-avatar');
+    expect(human?.avatar).toBeUndefined();
+
+    const customerJoined = router.joinPlaza({
+      occupantId: 'customer-no-avatar',
+      displayName: 'External Customer',
+      kind: 'EXTERNAL_CUSTOMER',
+      x: 1,
+      y: 0,
+      z: 0,
+      rotY: 0,
+    });
+    const customer = customerJoined.occupants.find((o) => o.occupantId === 'customer-no-avatar');
+    expect(customer?.avatar).toBeUndefined();
+
+    const explicitHumanJoined = router.joinPlaza({
+      occupantId: 'human-with-avatar',
+      displayName: 'Human With Mesh',
+      kind: 'HUMAN_USER',
+      avatar: {
+        kind: 'HUMAN_DEPTH_HEAD',
+        depthMeshUrl: 'inline://depth-head',
+        primaryColorHex: '#d99b78',
+        collarColorHex: '#38bdf8',
+      },
+      x: 2,
+      y: 0,
+      z: 0,
+      rotY: 0,
+    });
+    expect(
+      explicitHumanJoined.occupants.find((o) => o.occupantId === 'human-with-avatar')?.avatar?.kind,
+    ).toBe('HUMAN_DEPTH_HEAD');
+
+    const botJoined = router.joinPlaza({
+      occupantId: 'bot-no-avatar',
+      displayName: 'Default Bot',
+      kind: 'WORKSPACE_BOT',
+      x: 3,
+      y: 0,
+      z: 0,
+      rotY: 0,
+    });
+    expect(
+      botJoined.occupants.find((o) => o.occupantId === 'bot-no-avatar')?.avatar,
+    ).toMatchObject({
+      kind: 'BOT_PET',
+      shape: 'squircle',
+    });
   });
 });

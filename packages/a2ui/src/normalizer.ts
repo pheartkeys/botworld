@@ -711,6 +711,33 @@ export function compileAgentOutputToA2ui(
 
 const CustodyEventsListSchema = z.array(DeliverableCustodyEventSchema);
 
+export interface BuildDeliverablePassportOptions {
+  nowMs?: number;
+  waitThresholdMs?: number;
+  isBottlenecked?: boolean;
+}
+
+function resolvePassportBottleneckState(
+  record: DeliverableRecord,
+  sortedEvents: ReadonlyArray<DeliverableCustodyEvent>,
+  options?: BuildDeliverablePassportOptions,
+): boolean {
+  if (record.stage === 'ITERATED_OR_ARCHIVED') {
+    return false;
+  }
+  if (typeof options?.isBottlenecked === 'boolean') {
+    return options.isBottlenecked;
+  }
+  if (typeof options?.nowMs === 'number') {
+    const waitThresholdMs =
+      options.waitThresholdMs ?? DEFAULT_BOTTLENECK_WAIT_THRESHOLD_MS;
+    return options.nowMs - record.stageEnteredAtMs > waitThresholdMs;
+  }
+  return sortedEvents.some(
+    (ev) => ev.queueWaitMs >= DEFAULT_BOTTLENECK_WAIT_THRESHOLD_MS,
+  );
+}
+
 /**
  * Builds an 8-stage `DeliverablePassportCard` A2UI v1.0 stream (`surfaceUpdate`,
  * `dataModelUpdate`, `beginRendering`) from a `DeliverableRecord` and its
@@ -720,6 +747,7 @@ export function buildDeliverablePassportSurface(
   surfaceId: string,
   record: DeliverableRecord,
   events: DeliverableCustodyEvent[],
+  options?: BuildDeliverablePassportOptions,
 ): A2uiEnvelope[] {
   const cleanSurfaceId = surfaceId?.trim();
   if (!cleanSurfaceId) {
@@ -763,8 +791,10 @@ export function buildDeliverablePassportSurface(
     (sum, ev) => sum + ev.utilityUnits,
     0,
   );
-  const isBottlenecked = sortedEvents.some(
-    (ev) => ev.queueWaitMs >= DEFAULT_BOTTLENECK_WAIT_THRESHOLD_MS,
+  const isBottlenecked = resolvePassportBottleneckState(
+    parsedRecord,
+    sortedEvents,
+    options,
   );
 
   const actions: A2uiCardAction[] = [

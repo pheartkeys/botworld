@@ -35,7 +35,10 @@ import {
 } from './routes/approvals.js';
 import { registerDeliverableRoutes } from './routes/deliverables.js';
 import { registerMcpRoutes } from './routes/mcp.js';
-import { registerWorldWsRoutes } from './routes/ws-world.js';
+import {
+  registerWorldWsRoutes,
+  type WorldWsBroadcaster,
+} from './routes/ws-world.js';
 
 export * from './civic/utility-grid.js';
 export * from './civic/simulation-engine.js';
@@ -168,6 +171,7 @@ export async function buildWorldServer(
   const shardSignals = new Map<string, PublicPlazaSignalRecord[]>();
   const civicProposals: CivicProposalRecord[] = [];
   const approvalDecisions = new Map<string, ApprovalDecisionRecord>();
+  let wsBroadcaster: WorldWsBroadcaster | null = null;
 
   const mcpRegistry = buildCrosswalkMcpTools({
     nowMs,
@@ -196,9 +200,37 @@ export async function buildWorldServer(
           rotY: input.rotY,
           stratum: input.stratum,
         });
+        const citizen = shardRouter.getOccupant(input.occupantId);
+
+        if (nextShardId !== currentShardId) {
+          wsBroadcaster?.broadcastToShard(currentShardId, {
+            type: 'citizen_left',
+            shardId: currentShardId,
+            occupantId: input.occupantId,
+          });
+          if (citizen) {
+            wsBroadcaster?.broadcastToShard(nextShardId, {
+              type: 'citizen_joined',
+              shardId: nextShardId,
+              citizen,
+            });
+          }
+        } else {
+          wsBroadcaster?.broadcastToShard(nextShardId, {
+            type: 'citizen_moved',
+            shardId: nextShardId,
+            occupantId: input.occupantId,
+            x: input.x,
+            y: input.y,
+            z: input.z,
+            rotY: input.rotY,
+            ...(input.stratum !== undefined ? { stratum: input.stratum } : {}),
+          });
+        }
+
         return {
           shardId: nextShardId,
-          citizen: shardRouter.getOccupant(input.occupantId),
+          citizen,
         };
       }
 
@@ -217,9 +249,18 @@ export async function buildWorldServer(
         input.shardId,
       );
 
+      const citizen = shardRouter.getOccupant(input.occupantId);
+      if (citizen) {
+        wsBroadcaster?.broadcastToShard(joined.shardId, {
+          type: 'citizen_joined',
+          shardId: joined.shardId,
+          citizen,
+        });
+      }
+
       return {
         shardId: joined.shardId,
-        citizen: shardRouter.getOccupant(input.occupantId),
+        citizen,
       };
     },
     listPublicSignals(shardId: string) {
@@ -331,7 +372,8 @@ export async function buildWorldServer(
     };
   });
 
-  await registerWorldWsRoutes(app, shardRouter);
+  const broadcaster = await registerWorldWsRoutes(app, shardRouter);
+  wsBroadcaster = broadcaster;
   await registerMcpRoutes(app, { registry: mcpRegistry, authConfig });
   await registerApprovalRoutes(app, {
     authConfig,
@@ -350,7 +392,8 @@ export async function buildWorldServer(
       deps.telemetryProvider ??
       (() => ({ conversionVelocityRatio: 1.0, upstreamErrorRate: 0.0 }));
     tickTimer = setInterval(() => {
-      simulationEngine.stepTick(dtMs, telemetryProvider());
+      const tick = simulationEngine.stepTick(dtMs, telemetryProvider());
+      broadcaster.broadcastCivicTick(tick);
     }, dtMs);
     tickTimer.unref?.();
   }

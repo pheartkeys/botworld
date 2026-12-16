@@ -61,9 +61,18 @@ export class PlazaShardRouter {
     const parsed = ConnectedCitizenSchema.parse(citizen);
     const normalizedPreferred = this.normalizeOptionalShardId(preferredShardId);
 
+    const { avatar: parsedAvatar, ...restParsed } = parsed;
+    const isHumanArchetype =
+      restParsed.kind === 'HUMAN_USER' || restParsed.kind === 'EXTERNAL_CUSTOMER';
+    const resolvedAvatar = parsedAvatar
+      ? { ...parsedAvatar }
+      : isHumanArchetype
+        ? undefined
+        : { ...DEFAULT_BOT_PET_AVATAR };
+
     const normalizedCitizen: ConnectedCitizen = {
-      ...parsed,
-      avatar: parsed.avatar ? { ...parsed.avatar } : { ...DEFAULT_BOT_PET_AVATAR },
+      ...restParsed,
+      ...(resolvedAvatar ? { avatar: resolvedAvatar } : {}),
     };
 
     if (this.occupantToShard.has(normalizedCitizen.occupantId)) {

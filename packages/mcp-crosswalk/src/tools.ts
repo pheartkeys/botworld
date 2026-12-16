@@ -585,6 +585,7 @@ export function buildCrosswalkMcpTools(deps: McpToolDeps): CrosswalkMcpRegistry 
             surfaceId,
             found.deliverable,
             found.events,
+            { nowMs: nowMs() },
           );
 
           return formatOkResult({

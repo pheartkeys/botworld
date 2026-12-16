@@ -29,6 +29,8 @@ export async function registerDeliverableRoutes(
   app: FastifyInstance,
   deps: RegisterDeliverableRoutesDeps,
 ): Promise<void> {
+  const nowMs = deps.authConfig.nowMs ?? Date.now;
+
   app.get<{ Params: { code: string } }>(
     '/api/deliverables/:code/passport',
     async (request, reply) => {
@@ -106,6 +108,7 @@ export async function registerDeliverableRoutes(
         surfaceId,
         found.deliverable,
         found.events,
+        { nowMs: nowMs() },
       );
 
       return reply.code(200).send({
