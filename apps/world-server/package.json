@@ -3,13 +3,24 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "main": "./dist/server.js",
+  "types": "./dist/server.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js",
+      "default": "./dist/server.js"
+    }
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "pnpm run build && tsc -p tsconfig.typecheck.json --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
+    "@botworld/a2ui": "workspace:*",
     "@botworld/db": "workspace:*",
+    "@botworld/mcp-crosswalk": "workspace:*",
     "@botworld/shared": "workspace:*",
     "@fastify/websocket": "^11.0.0",
     "fastify": "^5.2.0",
