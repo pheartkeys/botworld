@@ -3,7 +3,7 @@ from __future__ import annotations
 from intel_media.config import IntelMediaSettings
 from intel_media.models import ResearchHarvestRequest, ResearchHarvestResponse, ResearchItem
 from intel_media.research.channels import CHANNEL_REGISTRY
-from intel_media.security import sanitize_untrusted_text, validate_safe_public_url
+from intel_media.security import sanitize_untrusted_text, validate_relay_or_gpu_url, validate_safe_public_url
 
 
 class ResearchHarvester:
@@ -15,6 +15,8 @@ class ResearchHarvester:
     async def harvest(self, req: ResearchHarvestRequest) -> ResearchHarvestResponse:
         if req.target_url:
             validate_safe_public_url(req.target_url)
+        if (req.cdp_relay_url or "").strip():
+            validate_relay_or_gpu_url(req.cdp_relay_url or "", self._settings)
 
         adapter = CHANNEL_REGISTRY[req.channel]
         result = await adapter.fetch(req, self._settings)

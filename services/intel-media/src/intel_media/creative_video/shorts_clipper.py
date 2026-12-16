@@ -30,6 +30,11 @@ from intel_media.models import (
     VideoClipAndScoreRequest,
     VideoClipAndScoreResponse,
 )
+from intel_media.security import (
+    ArtifactNotFoundError,
+    CrossWorkspaceArtifactError,
+    InvalidMediaSourceError,
+)
 from intel_media.storage import ArtifactStore
 
 OUT_WIDTH = 1080
@@ -156,8 +161,8 @@ def _group_words_into_cues(
         cues.append(
             CaptionCue(
                 text=" ".join(item.word for item in chunk),
-                start_sec=round(chunk[0].start, 3),
-                end_sec=round(chunk[-1].end, 3),
+                start=round(chunk[0].start, 3),
+                end=round(chunk[-1].end, 3),
             )
         )
     return cues
@@ -184,8 +189,8 @@ def _build_ass_bytes(cues: list[CaptionCue], theme: CaptionTheme) -> bytes:
     for cue in cues:
         subs.append(
             pysubs2.SSAEvent(
-                start=int(round(cue.start_sec * 1000)),
-                end=int(round(cue.end_sec * 1000)),
+                start=int(round(cue.start * 1000)),
+                end=int(round(cue.end * 1000)),
                 text=cue.text.replace("\n", " "),
             )
         )
@@ -246,16 +251,18 @@ class ShortsClipperService:
     ) -> tuple[int, int, float, float, float | None, float | None, list[float], float, str]:
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
-            raise ValueError("Unable to decode source video file")
+            raise InvalidMediaSourceError("Unable to decode source video file")
 
         try:
-            src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1280
-            src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 720
+            src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if src_w <= 0 or src_h <= 0 or total_frames <= 0:
+                raise InvalidMediaSourceError("Source video contains zero decodable frames")
             fps = float(cap.get(cv2.CAP_PROP_FPS))
             if fps <= 0.0 or math.isnan(fps):
                 fps = 24.0
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            total_dur = (total_frames / fps) if total_frames > 0 else 5.0
+            total_dur = total_frames / fps
 
             clip_start = max(0.0, min(start_sec, max(0.0, total_dur - 0.25)))
             target_end = end_sec if end_sec is not None else min(total_dur, clip_start + 30.0)
@@ -354,7 +361,10 @@ class ShortsClipperService:
             "s16le",
             "pipe:1",
         ]
-        proc = subprocess.run(cmd, capture_output=True, check=False, shell=False)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, check=False, shell=False, timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            raise InvalidMediaSourceError("Timed out decoding source audio track") from exc
         if proc.returncode != 0 or not proc.stdout:
             return [0.0] * num_secs
 
@@ -406,11 +416,19 @@ class ShortsClipperService:
         source_bytes: bytes | None = None,
     ) -> VideoClipAndScoreResponse:
         ffmpeg_bin = _resolve_ffmpeg_binary()
-        raw_video = (
-            source_bytes
-            if source_bytes is not None
-            else self._store.get_bytes(req.source_video_url, expected_workspace_id=req.workspace_id)
-        )
+        if source_bytes is not None:
+            raw_video = source_bytes
+        else:
+            try:
+                raw_video = self._store.get_bytes(req.source_video_url, expected_workspace_id=req.workspace_id)
+            except (CrossWorkspaceArtifactError, ArtifactNotFoundError):
+                raise
+            except FileNotFoundError as exc:
+                raise ArtifactNotFoundError(str(exc)) from exc
+            except ValueError as exc:
+                raise InvalidMediaSourceError(f"Invalid source_video_url: {exc}") from exc
+        if not raw_video:
+            raise InvalidMediaSourceError("Source video byte stream is empty")
         theme = resolve_whitelisted_caption_theme(req.caption_style)
 
         with tempfile.TemporaryDirectory(prefix="botworld_shorts_") as tmp_dir_str:
@@ -419,17 +437,22 @@ class ShortsClipperService:
             out_mp4 = tmp_dir / "short_1080x1920.mp4"
             in_mp4.write_bytes(raw_video)
 
-            (
-                src_w,
-                src_h,
-                clip_start,
-                clip_dur,
-                focus_cx,
-                focus_cy,
-                visual_motion,
-                face_hook_ratio,
-                tracking_mode,
-            ) = self._analyze_video_window(in_mp4, req.start_sec, req.end_sec)
+            try:
+                (
+                    src_w,
+                    src_h,
+                    clip_start,
+                    clip_dur,
+                    focus_cx,
+                    focus_cy,
+                    visual_motion,
+                    face_hook_ratio,
+                    tracking_mode,
+                ) = self._analyze_video_window(in_mp4, req.start_sec, req.end_sec)
+            except InvalidMediaSourceError:
+                raise
+            except (ValueError, cv2.error) as exc:
+                raise InvalidMediaSourceError(f"Corrupt or unreadable video source: {exc}") from exc
 
             crop_x, crop_y, crop_w, crop_h = _compute_9_by_16_crop_box(src_w, src_h, focus_cx, focus_cy)
             audio_rms = self._extract_audio_rms_per_sec(ffmpeg_bin, in_mp4, clip_start, clip_dur)
@@ -482,8 +505,8 @@ class ShortsClipperService:
                     _render_caption_overlay_png(cue_png, cue.text, theme)
                     cmd += ["-i", str(cue_png)]
                     in_idx = idx + 1
-                    s_t = max(0.0, cue.start_sec)
-                    e_t = max(s_t + 0.08, cue.end_sec)
+                    s_t = max(0.0, cue.start)
+                    e_t = max(s_t + 0.08, cue.end)
                     filter_steps.append(
                         f"[v{idx}][{in_idx}:v]overlay=0:0:eof_action=repeat:enable='between(t,{s_t:.3f},{e_t:.3f})'[v{in_idx}]"
                     )
@@ -508,7 +531,10 @@ class ShortsClipperService:
                 "aac",
                 str(out_mp4),
             ]
-            subprocess.run(cmd, check=True, shell=False)
+            try:
+                subprocess.run(cmd, check=True, shell=False, timeout=60)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                raise InvalidMediaSourceError("FFmpeg failed or timed out encoding 9:16 video clip") from exc
             clip_bytes = out_mp4.read_bytes()
 
         clip_video_url = self._store.put_bytes(

@@ -10,7 +10,10 @@ from intel_media.creative_video.router import router as creative_video_router
 from intel_media.outbound_gate.router import router as outbound_gate_router
 from intel_media.research.router import router as research_router
 from intel_media.security import (
+    ArtifactNotFoundError,
+    CrossWorkspaceArtifactError,
     InvalidAvatarSourceError,
+    InvalidMediaSourceError,
     UnsafeTargetUrlError,
     require_internal_token,
 )
@@ -30,8 +33,29 @@ def create_app(settings: IntelMediaSettings | None = None) -> FastAPI:
             content={"detail": {"code": exc.code, "message": str(exc)}},
         )
 
+    @app.exception_handler(CrossWorkspaceArtifactError)
+    async def _handle_cross_ws(_request: Request, exc: CrossWorkspaceArtifactError) -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={"detail": {"code": exc.code, "message": str(exc)}},
+        )
+
+    @app.exception_handler(ArtifactNotFoundError)
+    async def _handle_artifact_not_found(_request: Request, exc: ArtifactNotFoundError) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"detail": {"code": exc.code, "message": str(exc)}},
+        )
+
     @app.exception_handler(InvalidAvatarSourceError)
     async def _handle_invalid_avatar(_request: Request, exc: InvalidAvatarSourceError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": {"code": exc.code, "message": str(exc)}},
+        )
+
+    @app.exception_handler(InvalidMediaSourceError)
+    async def _handle_invalid_media(_request: Request, exc: InvalidMediaSourceError) -> JSONResponse:
         return JSONResponse(
             status_code=422,
             content={"detail": {"code": exc.code, "message": str(exc)}},

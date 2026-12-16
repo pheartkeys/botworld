@@ -3,6 +3,11 @@ from __future__ import annotations
 import re
 import unicodedata
 
+try:
+    import idna as _uts46_idna
+except ImportError:  # pragma: no cover
+    _uts46_idna = None  # type: ignore[assignment]
+
 from intel_media.models import (
     OutboundGateRejectionCode,
     OutboundGateRequest,
@@ -13,10 +18,15 @@ MAX_SUBJECT_CHARS = 90
 MAX_BODY_WORDS = 220
 MAX_LINKS = 1
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad]")
+# Includes CGJ (\u034f), ALM (\u061c), MVS (\u180e), ZWSP/ZWNJ/ZWJ/LRM/RLM (\u200b-\u200f),
+# bidi controls (\u202a-\u202e, \u2066-\u2069), invisible math/word joiner (\u2060-\u2064),
+# deprecated format chars (\u206a-\u206f), variation selectors (\ufe00-\ufe0f), BOM (\ufeff), soft hyphen (\u00ad).
+_INVISIBLE_CHARS_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufe00-\ufe0f\ufeff]"
+)
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]*)\]\((https?://[^\s)]+)\)", re.IGNORECASE)
 _BARE_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
-_MERGE_TAG_RE = re.compile(r"\{\{[^{}\n]*\}\}|\{%[^{}%\n]*%\}")
+_MERGE_TAG_RE = re.compile(r"\{\{[^\n]{1,200}?\}\}|\{%[^\n]{1,200}?%\}")
 
 _SPAM_AND_AI_TELL_PHRASES: tuple[str, ...] = (
     "i hope this email finds you well",
@@ -38,29 +48,37 @@ _SPAM_AND_AI_TELL_PHRASES: tuple[str, ...] = (
 
 
 def strip_zero_width(text: str, replacement: str = "") -> str:
-    return _ZERO_WIDTH_RE.sub(replacement, text or "")
+    return _INVISIBLE_CHARS_RE.sub(replacement, text or "")
+
+
+def _encode_uts46_label(label: str) -> str:
+    if _uts46_idna is not None:
+        try:
+            return _uts46_idna.encode(label, uts46=True).decode("ascii").lower()
+        except _uts46_idna.IDNAError:
+            pass
+    if label.startswith("xn--"):
+        try:
+            decoded = label.encode("ascii").decode("idna")
+            return decoded.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return label.lower()
+    try:
+        return label.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return label.lower()
 
 
 def canonicalize_domain_ascii(raw_domain: str) -> str:
     norm = unicodedata.normalize("NFKC", strip_zero_width(raw_domain)).strip().lower().strip(".")
     if not norm:
         return ""
-    labels: list[str] = []
-    for label in norm.split("."):
-        if not label:
-            continue
-        if label.startswith("xn--"):
-            try:
-                decoded = label.encode("ascii").decode("idna")
-                ascii_label = decoded.encode("idna").decode("ascii").lower()
-            except UnicodeError:
-                ascii_label = label.lower()
-        else:
-            try:
-                ascii_label = label.encode("idna").decode("ascii").lower()
-            except UnicodeError:
-                ascii_label = label.lower()
-        labels.append(ascii_label)
+    if _uts46_idna is not None:
+        try:
+            return _uts46_idna.encode(norm, uts46=True).decode("ascii").lower()
+        except _uts46_idna.IDNAError:
+            pass
+    labels = [_encode_uts46_label(lbl) for lbl in norm.split(".") if lbl]
     return ".".join(labels)
 
 
@@ -76,14 +94,28 @@ def canonicalize_email_and_domain(raw_email: str) -> tuple[str, str, str]:
     return f"{local_clean}@{domain_ascii}", local_clean, domain_ascii
 
 
+def _norm_url_token(url: str) -> str:
+    return url.strip().rstrip(".,;:!?").lower()
+
+
 def count_distinct_links(body: str) -> int:
-    """Count HTTP(S) links in `body` without double-counting markdown `[label](url)` anchors."""
-    cleaned = strip_zero_width(body)
+    """Count HTTP(S) links in `body`, deduplicating `[label](target)` only when `label == target`."""
+    cleaned = unicodedata.normalize("NFKC", strip_zero_width(body))
     spans: list[tuple[int, int]] = []
-    md_count = 0
+    md_url_count = 0
+
     for match in _MARKDOWN_LINK_RE.finditer(cleaned):
-        md_count += 1
+        label = match.group(1).strip()
+        target = match.group(2).strip()
         spans.append(match.span())
+
+        if _norm_url_token(label) == _norm_url_token(target):
+            md_url_count += 1
+        else:
+            distinct_in_anchor = {_norm_url_token(target)}
+            for label_url in _BARE_URL_RE.findall(label):
+                distinct_in_anchor.add(_norm_url_token(label_url))
+            md_url_count += len(distinct_in_anchor)
 
     if spans:
         chars = list(cleaned)
@@ -95,7 +127,7 @@ def count_distinct_links(body: str) -> int:
         remainder = cleaned
 
     bare_count = len(_BARE_URL_RE.findall(remainder))
-    return md_count + bare_count
+    return md_url_count + bare_count
 
 
 def _contains_spam_or_ai_tell(subject: str, body: str) -> bool:
@@ -142,19 +174,19 @@ def validate_outbound_email(req: OutboundGateRequest) -> OutboundGateResult:
 
     canonical_email, local_part, domain_ascii = canonicalize_email_and_domain(req.recipient_email)
 
-    subject_clean = strip_zero_width(req.subject).strip()
-    if len(subject_clean) > MAX_SUBJECT_CHARS:
+    subject_norm = unicodedata.normalize("NFKC", strip_zero_width(req.subject)).strip()
+    if len(subject_norm) > MAX_SUBJECT_CHARS:
         reasons.append("SUBJECT_TOO_LONG")
 
-    body_clean = strip_zero_width(req.body)
-    word_count = len(body_clean.split())
+    body_norm = unicodedata.normalize("NFKC", strip_zero_width(req.body))
+    word_count = len(body_norm.split())
     if word_count > MAX_BODY_WORDS:
         reasons.append("BODY_TOO_LONG")
 
     if count_distinct_links(req.body) > MAX_LINKS:
         reasons.append("TOO_MANY_LINKS")
 
-    if _MERGE_TAG_RE.search(subject_clean) or _MERGE_TAG_RE.search(body_clean):
+    if _MERGE_TAG_RE.search(subject_norm) or _MERGE_TAG_RE.search(body_norm):
         reasons.append("UNRESOLVED_MERGE_TAG")
 
     if _contains_spam_or_ai_tell(req.subject, req.body):

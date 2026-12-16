@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from intel_media.config import IntelMediaSettings
-from intel_media.security import validate_safe_public_url
+from intel_media.security import UnsafeTargetUrlError, validate_relay_or_gpu_url
 
 PROVIDER_CASCADE_ORDER: tuple[str, ...] = (
     "RUNNER_LOCAL_GPU",
@@ -85,13 +85,7 @@ class ImageProviderCascade:
         self._settings = settings
 
     def _validate_runner_gpu_url(self, url: str) -> str:
-        parts = urllib.parse.urlsplit(url.strip())
-        host = (parts.hostname or "").lower().rstrip(".")
-        if parts.scheme.lower() in {"http", "https"} and host in {
-            h.lower() for h in self._settings.allowed_relay_hosts
-        }:
-            return url.strip()
-        return validate_safe_public_url(url, strict_dns=True)
+        return validate_relay_or_gpu_url(url, self._settings)
 
     async def _try_json_image_endpoint(
         self,
@@ -124,6 +118,10 @@ class ImageProviderCascade:
         runner_gpu_url: str | None = None,
         palette: list[str] | None = None,
     ) -> tuple[bytes, str]:
+        # Validate explicit request runner_gpu_url against SSRF / port abuse immediately
+        if (runner_gpu_url or "").strip():
+            self._validate_runner_gpu_url(runner_gpu_url or "")
+
         # Tier 1: Optional @botworld/runner local GPU offload
         effective_gpu_url = (runner_gpu_url or self._settings.runner_gpu_url or "").strip()
         if prefer_runner_gpu and effective_gpu_url:
@@ -136,6 +134,8 @@ class ImageProviderCascade:
                 )
                 if raw:
                     return raw, "RUNNER_LOCAL_GPU"
+            except UnsafeTargetUrlError:
+                raise
             except Exception:
                 pass
 

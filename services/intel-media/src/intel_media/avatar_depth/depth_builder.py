@@ -15,7 +15,7 @@ import trimesh
 
 from intel_media.config import IntelMediaSettings
 from intel_media.models import AvatarDepthMeshRequest, AvatarDepthMeshResponse
-from intel_media.security import InvalidAvatarSourceError
+from intel_media.security import CrossWorkspaceArtifactError, InvalidAvatarSourceError
 from intel_media.storage import ArtifactStore
 
 MAX_SCAN_VIDEO_DURATION_SEC = 5.5
@@ -248,6 +248,8 @@ class VolumetricHeadBuilder:
         if source_bytes is None:
             try:
                 raw_bytes = self._store.get_bytes(req.source_url, expected_workspace_id=req.workspace_id)
+            except CrossWorkspaceArtifactError:
+                raise
             except (FileNotFoundError, ValueError) as exc:
                 raise InvalidAvatarSourceError(f"Avatar source artifact unavailable: {exc}") from exc
         else:

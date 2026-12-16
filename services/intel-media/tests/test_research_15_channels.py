@@ -87,8 +87,77 @@ def test_cookie_gated_channel_requires_opt_in_cdp_relay_and_succeeds_with_runner
         },
     )
     assert relayed.status_code == 200
-    assert relayed.json()["status"] == "OK"
-    assert relayed.json()["items"][0]["access_mode"] == "runner_cdp"
+    relayed_body = relayed.json()
+    assert relayed_body["status"] == "OK"
+    assert relayed_body["items"][0]["access_mode"] == "runner_cdp"
+    assert "error_code" not in relayed_body
+    assert "published_at" not in relayed_body["items"][0]
+
+
+def test_research_limit_100_relay_ssrf_without_token_and_relay_error_handling(monkeypatch):
+    client = TestClient(create_app(IntelMediaSettings(internal_token="tok", sandbox_mode=False)))
+
+    # limit=100 is accepted (matching @botworld/shared); limit=101 is 422
+    sbx_client = TestClient(create_app(IntelMediaSettings(internal_token="tok", sandbox_mode=True)))
+    ok_100 = sbx_client.post(
+        "/internal/research/harvest",
+        headers={"x-internal-token": "tok"},
+        json={"workspace_id": "ws-1", "channel": "web", "query": "ops", "limit": 100},
+    )
+    assert ok_100.status_code == 200
+    too_high = sbx_client.post(
+        "/internal/research/harvest",
+        headers={"x-internal-token": "tok"},
+        json={"workspace_id": "ws-1", "channel": "web", "query": "ops", "limit": 101},
+    )
+    assert too_high.status_code == 422
+
+    # Invalid workspace_id rejected with 422
+    bad_ws = sbx_client.post(
+        "/internal/research/harvest",
+        headers={"x-internal-token": "tok"},
+        json={"workspace_id": "../escape", "channel": "web", "query": "ops"},
+    )
+    assert bad_ws.status_code == 422
+
+    # Unsafe cdp_relay_url rejected with 400 UNSAFE_TARGET_URL even when cdp_relay_token is omitted
+    for bad_relay in (
+        "http://169.254.169.254/cdp",
+        "http://127.0.0.1:6379/cdp",
+        "https://user:pass@runner-relay.local/cdp",
+        "file:///etc/passwd",
+    ):
+        res_bad_relay = client.post(
+            "/internal/research/harvest",
+            headers={"x-internal-token": "tok"},
+            json={
+                "workspace_id": "ws-1",
+                "channel": "xiaohongshu",
+                "query": "hooks",
+                "cdp_relay_url": bad_relay,
+            },
+        )
+        assert res_bad_relay.status_code == 400
+        assert res_bad_relay.json()["detail"]["code"] == "UNSAFE_TARGET_URL"
+
+    # Relay upstream 502 maps cleanly to ChannelResult(status="ERROR") instead of 500
+    async def failing_relay_post(self, *args, **kwargs):
+        return httpx.Response(502, json={"error": "bad gateway"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", failing_relay_post)
+    relay_err = client.post(
+        "/internal/research/harvest",
+        headers={"x-internal-token": "tok"},
+        json={
+            "workspace_id": "ws-1",
+            "channel": "xiaohongshu",
+            "query": "hooks",
+            "cdp_relay_url": "https://runner-relay.local/cdp/exec",
+            "cdp_relay_token": "runner-cdp-jwt",
+        },
+    )
+    assert relay_err.status_code == 200
+    assert relay_err.json()["status"] == "ERROR"
 
 
 async def _async_val(v):

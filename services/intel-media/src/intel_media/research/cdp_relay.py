@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import urllib.parse
 from typing import Any
 import httpx
 
 from intel_media.config import IntelMediaSettings
-from intel_media.security import UnsafeTargetUrlError, validate_safe_public_url
+from intel_media.security import validate_relay_or_gpu_url
 
 
 class RunnerCdpRelayClient:
@@ -15,24 +14,7 @@ class RunnerCdpRelayClient:
         self._settings = settings
 
     def _validate_relay_url(self, relay_url: str) -> str:
-        cleaned = (relay_url or "").strip()
-        if not cleaned:
-            raise UnsafeTargetUrlError("Missing cdp_relay_url")
-        parts = urllib.parse.urlsplit(cleaned)
-        scheme = parts.scheme.lower()
-        host = (parts.hostname or "").lower().rstrip(".")
-        if scheme not in {"http", "https"} or not host:
-            raise UnsafeTargetUrlError(f"Invalid runner CDP relay URL: {relay_url!r}")
-        if parts.username is not None or parts.password is not None:
-            raise UnsafeTargetUrlError("Credentials in runner CDP relay URL are disallowed")
-
-        allowed_hosts = {h.lower() for h in self._settings.allowed_relay_hosts}
-        if host in allowed_hosts:
-            return cleaned
-
-        if scheme != "https":
-            raise UnsafeTargetUrlError("Remote runner CDP relay requires https")
-        return validate_safe_public_url(cleaned)
+        return validate_relay_or_gpu_url(relay_url, self._settings)
 
     async def fetch_via_runner(
         self,

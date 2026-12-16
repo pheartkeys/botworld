@@ -83,3 +83,36 @@ def test_markdown_link_is_not_double_counted_and_idna_punycode_dnc_matches():
     )
     assert res_idna_blocked.allowed is False
     assert "DNC_MATCH" in res_idna_blocked.reasons
+
+
+def test_multi_url_markdown_invisible_cgj_nested_fullwidth_merge_tags_and_uts46_eszett():
+    from intel_media.models import OutboundGateRequest
+    from intel_media.outbound_gate.validator import count_distinct_links
+
+    assert count_distinct_links("[https://acme.io/a](https://acme.io/a)") == 1
+    assert count_distinct_links("[https://a.co](https://b.co)") == 2
+    assert count_distinct_links("[https://a.co https://b.co](https://c.co)") == 3
+
+    # UTS-46 parity for German Eszett (ß -> xn--strae-oqa, matching Node url.domainToASCII)
+    canon_de, _loc, dom_de = canonicalize_email_and_domain("ops@straße.de")
+    assert dom_de == "xn--strae-oqa.de"
+    assert canon_de == "ops@xn--strae-oqa.de"
+
+    res = validate_outbound_email(
+        OutboundGateRequest(
+            recipient_email="ops@xn--strae-oqa.de",
+            subject="Hi ｛｛first_name｝｝",
+            body="Let's del\u034fve into [https://a.co](https://b.co) for {{ {company} }}.",
+            dnc_domains=["straße.de"],
+            verification_status="VALID",
+            has_unsubscribe_footer=True,
+        )
+    )
+    assert res.allowed is False
+    assert set(res.reasons) == {
+        "TOO_MANY_LINKS",
+        "UNRESOLVED_MERGE_TAG",
+        "SPAM_OR_AI_TELL_DETECTED",
+        "DNC_MATCH",
+    }
+

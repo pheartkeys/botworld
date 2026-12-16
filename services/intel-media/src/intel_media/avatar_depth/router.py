@@ -8,7 +8,11 @@ from intel_media.models import AvatarDepthMeshRequest, AvatarDepthMeshResponse
 router = APIRouter()
 
 
-@router.post("/internal/avatar/depth-mesh", response_model=AvatarDepthMeshResponse)
+@router.post(
+    "/internal/avatar/depth-mesh",
+    response_model=AvatarDepthMeshResponse,
+    response_model_exclude_none=True,
+)
 def build_avatar_depth_mesh(req: AvatarDepthMeshRequest, request: Request) -> AvatarDepthMeshResponse:
     builder = VolumetricHeadBuilder(
         settings=request.app.state.settings,

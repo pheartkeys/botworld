@@ -3,8 +3,10 @@ from __future__ import annotations
 import re
 from pathlib import Path, PurePosixPath
 
+from intel_media.security import ArtifactNotFoundError, CrossWorkspaceArtifactError
+
 S3_URI_PREFIX = "s3://botworld-artifacts/"
-_WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 class ArtifactStore:
@@ -18,8 +20,6 @@ class ArtifactStore:
     def _validate_workspace_id(workspace_id: str) -> str:
         if not isinstance(workspace_id, str) or not _WORKSPACE_ID_RE.fullmatch(workspace_id):
             raise ValueError(f"Invalid workspace_id for artifact storage: {workspace_id!r}")
-        if ".." in workspace_id:
-            raise ValueError(f"Traversal disallowed in workspace_id: {workspace_id!r}")
         return workspace_id
 
     @staticmethod
@@ -50,7 +50,7 @@ class ArtifactStore:
         data: bytes,
         content_type: str = "application/octet-stream",
     ) -> str:
-        del content_type  # Stored as raw bytes locally; preserved for S3 adapter parity.
+        del content_type
         target, posix_key = self._target_file_path(workspace_id, key)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
@@ -64,7 +64,7 @@ class ArtifactStore:
             raise ValueError(f"Malformed artifact URI (missing key): {uri!r}")
         workspace_id, rel_key = remainder.split("/", 1)
         if expected_workspace_id is not None and workspace_id != expected_workspace_id:
-            raise ValueError(
+            raise CrossWorkspaceArtifactError(
                 f"Cross-workspace artifact access denied ({workspace_id!r} != {expected_workspace_id!r})"
             )
         target, posix_key = self._target_file_path(workspace_id, rel_key)
@@ -73,7 +73,7 @@ class ArtifactStore:
     def resolve_path(self, uri: str, expected_workspace_id: str | None = None) -> Path:
         _ws, _key, target = self.parse_uri(uri, expected_workspace_id=expected_workspace_id)
         if not target.is_file():
-            raise FileNotFoundError(f"Artifact not found: {uri}")
+            raise ArtifactNotFoundError(f"Artifact not found: {uri}")
         return target
 
     def get_bytes(self, uri: str, expected_workspace_id: str | None = None) -> bytes:

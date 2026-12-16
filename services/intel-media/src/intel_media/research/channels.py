@@ -21,7 +21,12 @@ from intel_media.config import IntelMediaSettings
 from intel_media.models import RESEARCH_CHANNELS, ResearchChannelId, ResearchHarvestRequest, ResearchItem
 from intel_media.research.base import ChannelResult, ResearchChannel
 from intel_media.research.cdp_relay import RunnerCdpRelayClient
-from intel_media.security import sanitize_untrusted_text, validate_safe_public_url
+from intel_media.security import (
+    UnsafeTargetUrlError,
+    sanitize_untrusted_text,
+    validate_relay_or_gpu_url,
+    validate_safe_public_url,
+)
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _META_DESC_RE = re.compile(
@@ -247,9 +252,33 @@ class TableDrivenResearchChannel(ResearchChannel):
         if req.target_url:
             validate_safe_public_url(req.target_url)
 
+        if (req.cdp_relay_url or "").strip():
+            validate_relay_or_gpu_url(req.cdp_relay_url or "", settings)
+
         has_cdp_relay = bool((req.cdp_relay_url or "").strip() and (req.cdp_relay_token or "").strip())
         if has_cdp_relay:
-            return await _relay_items(self.channel_id, req, settings)
+            try:
+                return await _relay_items(self.channel_id, req, settings)
+            except UnsafeTargetUrlError:
+                raise
+            except PermissionError as exc:
+                return ChannelResult(
+                    status="NEED_LOGIN",
+                    error_code="CDP_OPT_IN_REQUIRED",
+                    message=str(exc),
+                )
+            except httpx.HTTPStatusError as exc:
+                return ChannelResult(
+                    status="ERROR",
+                    error_code="CDP_RELAY_HTTP_ERROR",
+                    message=f"Runner CDP relay returned HTTP {exc.response.status_code}",
+                )
+            except httpx.HTTPError as exc:
+                return ChannelResult(
+                    status="ERROR",
+                    error_code="CDP_RELAY_NETWORK_ERROR",
+                    message=str(exc),
+                )
 
         if settings.sandbox_mode:
             return ChannelResult(

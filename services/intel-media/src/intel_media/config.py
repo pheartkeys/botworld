@@ -38,6 +38,16 @@ class IntelMediaSettings(BaseModel):
         "localhost",
         "runner-relay.local",
     )
+    allowed_relay_ports: tuple[int, ...] = (
+        443,
+        3000,
+        4100,
+        7860,
+        8000,
+        8080,
+        8188,
+        9222,
+    )
     request_timeout_sec: float = 15.0
     enable_whisper: bool = Field(
         default_factory=lambda: _env_bool("INTEL_MEDIA_ENABLE_WHISPER", False)

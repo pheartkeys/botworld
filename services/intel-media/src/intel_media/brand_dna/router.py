@@ -8,7 +8,11 @@ from intel_media.models import BrandDnaExtractRequest, BrandDnaProfile
 router = APIRouter()
 
 
-@router.post("/internal/brand-dna/extract", response_model=BrandDnaProfile)
+@router.post(
+    "/internal/brand-dna/extract",
+    response_model=BrandDnaProfile,
+    response_model_exclude_none=True,
+)
 async def extract_brand_dna(req: BrandDnaExtractRequest, request: Request) -> BrandDnaProfile:
     extractor = BrandDnaExtractor(
         settings=request.app.state.settings,

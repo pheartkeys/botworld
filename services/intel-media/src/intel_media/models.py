@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field
+
+WorkspaceIdStr = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 
 RESEARCH_CHANNELS: tuple[str, ...] = (
     "web",
@@ -65,8 +67,10 @@ GridPosition = Literal[
     "top_left",
     "top_center",
     "top_right",
+    "center_left",
     "middle_left",
     "center",
+    "center_right",
     "middle_right",
     "bottom_left",
     "bottom_center",
@@ -75,11 +79,11 @@ GridPosition = Literal[
 
 
 class ResearchHarvestRequest(BaseModel):
-    workspace_id: str = Field(min_length=1)
+    workspace_id: WorkspaceIdStr
     channel: ResearchChannelId
     query: str | None = None
     target_url: str | None = None
-    limit: int = Field(default=5, ge=1, le=50)
+    limit: int = Field(default=5, ge=1, le=100)
     cdp_relay_url: str | None = None
     cdp_relay_token: str | None = None
 
@@ -104,7 +108,7 @@ class ResearchHarvestResponse(BaseModel):
 
 
 class BrandDnaExtractRequest(BaseModel):
-    workspace_id: str = Field(min_length=1)
+    workspace_id: WorkspaceIdStr
     url: str = Field(min_length=1)
 
 
@@ -122,8 +126,8 @@ class BrandDnaProfile(BaseModel):
 
 
 class CreativeRenderRequest(BaseModel):
-    workspace_id: str = Field(min_length=1)
-    mode: Literal["BRAND_CREATIVE", "PHOTO_STUDIO"] = "BRAND_CREATIVE"
+    workspace_id: WorkspaceIdStr
+    mode: Literal["BRAND_CAMPAIGN", "PHOTO_STUDIO", "BRAND_CREATIVE"] = "BRAND_CAMPAIGN"
     format_id: CreativeFormatId
     photo_style_id: str | None = None
     prefer_runner_gpu: bool = False
@@ -156,8 +160,8 @@ class TranscriptWord(BaseModel):
 
 class CaptionCue(BaseModel):
     text: str
-    start_sec: float
-    end_sec: float
+    start: float
+    end: float
 
 
 class RetentionPoint(BaseModel):
@@ -166,7 +170,7 @@ class RetentionPoint(BaseModel):
 
 
 class VideoClipAndScoreRequest(BaseModel):
-    workspace_id: str = Field(min_length=1)
+    workspace_id: WorkspaceIdStr
     source_video_url: str = Field(min_length=1)
     start_sec: float = Field(default=0.0, ge=0.0)
     end_sec: float | None = None
@@ -188,7 +192,7 @@ class VideoClipAndScoreResponse(BaseModel):
 
 
 class AvatarDepthMeshRequest(BaseModel):
-    workspace_id: str = Field(min_length=1)
+    workspace_id: WorkspaceIdStr
     source_url: str = Field(min_length=1)
     source_kind: Literal["SELFIE_IMAGE", "SCAN_VIDEO"] = "SELFIE_IMAGE"
     grid_size: int = Field(default=32, ge=16, le=96)

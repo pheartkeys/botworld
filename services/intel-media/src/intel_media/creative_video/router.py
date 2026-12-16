@@ -14,7 +14,11 @@ from intel_media.models import (
 router = APIRouter()
 
 
-@router.post("/internal/creative/render", response_model=CreativeRenderResponse)
+@router.post(
+    "/internal/creative/render",
+    response_model=CreativeRenderResponse,
+    response_model_exclude_none=True,
+)
 async def render_creative(req: CreativeRenderRequest, request: Request) -> CreativeRenderResponse:
     svc = CreativeRenderService(
         settings=request.app.state.settings,
@@ -23,7 +27,11 @@ async def render_creative(req: CreativeRenderRequest, request: Request) -> Creat
     return await svc.render(req)
 
 
-@router.post("/internal/video/clip-and-score", response_model=VideoClipAndScoreResponse)
+@router.post(
+    "/internal/video/clip-and-score",
+    response_model=VideoClipAndScoreResponse,
+    response_model_exclude_none=True,
+)
 def clip_and_score_video(req: VideoClipAndScoreRequest, request: Request) -> VideoClipAndScoreResponse:
     svc = ShortsClipperService(
         settings=request.app.state.settings,
